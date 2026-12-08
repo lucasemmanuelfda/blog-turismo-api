@@ -6,10 +6,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import crud, models, schemas
+from app.config import get_settings
 from app.database import get_db
 from app.routers.deps import require_admin
 from app.services.ai import ai_service
 from app.services.images import add_attribution, image_urls, insert_images
+from app.services.instagram import generate_ig_caption, publish_to_instagram
+from app.timeutil import utcnow
+
+import httpx
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,67 @@ def publish_due(
     """Publica todos os posts agendados cuja data já expirou."""
     count = crud.publish_due_posts(db)
     return {"published": count}
+
+
+def _publish_post_to_ig(post: models.Post, db: Session) -> dict:
+    caption = generate_ig_caption(post)
+    try:
+        ig_id = publish_to_instagram(post.cover_image, caption)
+    except (RuntimeError, ValueError, httpx.HTTPError) as exc:
+        raise HTTPException(status_code=502, detail=f"Falha ao publicar no Instagram: {exc}") from exc
+
+    post.ig_post_id = ig_id
+    post.ig_published_at = utcnow()
+    db.commit()
+    return {"status": "published", "post_id": post.id, "ig_post_id": ig_id}
+
+
+@router.post("/publish-instagram", response_model=dict)
+def publish_instagram(
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin),
+):
+    """Publica no Instagram o post publicado mais recente ainda não enviado."""
+    settings = get_settings()
+    if not settings.ig_user_id or not settings.ig_access_token:
+        return {"status": "skipped", "reason": "instagram_not_configured"}
+
+    post = (
+        db.query(models.Post)
+        .filter(
+            models.Post.status == "published",
+            models.Post.ig_post_id.is_(None),
+            models.Post.cover_image.like("https://%"),
+        )
+        .order_by(models.Post.published_at.desc())
+        .first()
+    )
+    if not post or not post.cover_image:
+        return {"status": "skipped", "reason": "no_eligible_post"}
+
+    return _publish_post_to_ig(post, db)
+
+
+@router.post("/{post_id}/publish-instagram", response_model=dict)
+def publish_post_instagram(
+    post_id: int,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin),
+):
+    """Publica no Instagram um post publicado específico."""
+    post = crud.get_post(db, post_id)
+    if not post:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post não encontrado")
+    if post.status != "published" or not post.cover_image or not post.cover_image.startswith("https://"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Post precisa estar publicado e ter cover_image HTTPS",
+        )
+    settings = get_settings()
+    if not settings.ig_user_id or not settings.ig_access_token:
+        return {"status": "skipped", "reason": "instagram_not_configured"}
+
+    return _publish_post_to_ig(post, db)
 
 
 @router.post("/relink", response_model=dict)

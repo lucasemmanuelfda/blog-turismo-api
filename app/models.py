@@ -52,6 +52,8 @@ class Post(Base):
     meta_description: Mapped[str] = mapped_column(Text, default="")
 
     is_ai_generated: Mapped[bool] = mapped_column(Boolean, default=False)
+    ig_post_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    ig_published_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=utcnow, onupdate=utcnow

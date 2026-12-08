@@ -37,6 +37,10 @@ def migrate():
             conn.execute(text("ALTER TABLE posts ADD COLUMN kit_recommendations TEXT NOT NULL DEFAULT '[]'"))
         if "related_post_id" not in columns:
             conn.execute(text("ALTER TABLE posts ADD COLUMN related_post_id INTEGER REFERENCES posts(id)"))
+        if "ig_post_id" not in columns:
+            conn.execute(text("ALTER TABLE posts ADD COLUMN ig_post_id VARCHAR(100)"))
+        if "ig_published_at" not in columns:
+            conn.execute(text("ALTER TABLE posts ADD COLUMN ig_published_at TIMESTAMP"))
         
         indexes = {idx["name"] for idx in inspector.get_indexes("posts")}
         for col in ("scheduled_at", "category_id", "related_post_id", "created_at", "published_at"):

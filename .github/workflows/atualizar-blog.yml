@@ -31,6 +31,13 @@ jobs:
           res=$(retry_curl -X POST "${{ vars.API_URL }}/posts/publish-due" -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || true)
           echo "Publicação agendada: $res"
 
+      - name: Publicar post do dia no Instagram
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+        run: |
+          curl -sS -X POST "${{ vars.API_URL }}/posts/publish-instagram" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
+            -w "\nHTTP %{http_code}\n" || true
+
       - name: Notificar IndexNow (indexaÃ§Ã£o em minutos)
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
         run: |

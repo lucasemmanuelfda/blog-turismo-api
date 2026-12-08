@@ -1351,19 +1351,24 @@ ${erro ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>` : ""}
 }
 
 function postAdminRow(post) {
+  const isPublished = post.status === "published";
   const isPublishable = post.status === "draft" || post.status === "scheduled";
-  const publicUrl = post.status === "published" ? `/post/${esc(post.slug)}/` : null;
+  const publicUrl = isPublished ? `/post/${esc(post.slug)}/` : null;
+  const igBadge = isPublished && post.ig_post_id
+    ? `<span class="badge text-bg-success" title="ID: ${esc(post.ig_post_id)}">IG</span>`
+    : "";
   const scheduledAt = post.scheduled_at
     ? `<div class="small text-body-secondary">Agendado para ${esc(new Date(post.scheduled_at).toLocaleString("pt-BR"))}</div>`
     : "";
   return `<div class="list-group-item d-flex flex-wrap align-items-center gap-2">
   <div class="flex-grow-1">
-    <div class="fw-semibold text-truncate">${esc(post.title)} <span class="text-body-secondary small">#${post.id}</span></div>
+    <div class="fw-semibold text-truncate">${esc(post.title)} <span class="text-body-secondary small">#${post.id}</span> ${igBadge}</div>
     <div class="small text-body-secondary text-truncate">${esc((post.summary || post.meta_description || "").slice(0, 110))}</div>
     ${scheduledAt}
   </div>
   ${publicUrl ? `<a class="btn btn-sm btn-outline-secondary" href="${publicUrl}" target="_blank" rel="noopener">Ver</a>` : ""}
-  ${isPublishable ? `<form method="post" action="${ADMIN_ROOT}/publish"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-primary" type="submit">Publicar</button></form>` : ""}
+  ${isPublishable ? `<form method="post" action="${ADMIN_ROOT}/publish"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-primary" type="submit">Publicar agora</button></form>` : ""}
+  ${isPublished && !post.ig_post_id ? `<form method="post" action="${ADMIN_ROOT}/publish-instagram"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Postar no IG</button></form>` : ""}
   <form method="post" action="${ADMIN_ROOT}/refresh-images"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Imagens</button></form>
   <form method="post" action="${ADMIN_ROOT}/kit"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Kit</button></form>
   <form method="post" action="${ADMIN_ROOT}/delete"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-danger" type="submit">Excluir</button></form>
@@ -1539,6 +1544,7 @@ async function adminPostAction(request, action) {
   }
   const label =
     action === "publish" ? "Post publicado" :
+    action === "publish-instagram" ? "Publicado no Instagram" :
     action === "delete" ? "Post excluído" :
     action === "kit" ? "Kit de afiliado regenerado" :
     "Imagens atualizadas";
@@ -1584,7 +1590,7 @@ async function handleRoute(request, env, ctx, url, path, origin, method) {
         if (path === ADMIN_ROOT + "/senha") return adminChangePasswordAction(request);
         if (path === ADMIN_ROOT + "/generate") return adminGenerateAction(request);
         const action = path.slice((ADMIN_ROOT + "/").length);
-        if (["publish", "delete", "refresh-images", "kit"].includes(action)) {
+        if (["publish", "publish-instagram", "delete", "refresh-images", "kit"].includes(action)) {
           return adminPostAction(request, action);
         }
         return adminRedirect(ADMIN_ROOT);

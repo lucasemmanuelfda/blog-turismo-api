@@ -58,6 +58,11 @@ class Settings(BaseSettings):
     # Valida as imagens antes de salvar (troca por fallback se não houver foto)
     validate_images: bool = True
 
+    # Instagram Graph API (opcional; se vazio, publicação no IG é ignorada)
+    ig_user_id: str = ""
+    ig_access_token: str = ""
+    site_url: str = "https://blog-turismo-api.lucasemmanuel2005.workers.dev"
+
 
 @lru_cache
 def get_settings() -> Settings:
