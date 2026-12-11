@@ -50,14 +50,16 @@ def test_google_trends_fallback_keyword_when_first_empty(tmp_path):
 
 
 def test_trends_database_persistence(tmp_path):
+    from datetime import datetime, timezone
     from app.database import Base, SessionLocal, engine
     from app.models import AppSetting
     from app.services.trends import TRENDS_SETTING_KEY
 
+    today_key = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     Base.metadata.create_all(bind=engine)
     p = str(tmp_path / "trends.json")
     svc = TrendService(path=p)
-    svc.data["2026-11-02"] = ["destinos nordeste", "trilhas minas"]
+    svc.data[today_key] = ["destinos nordeste", "trilhas minas"]
     svc._save()
 
     with SessionLocal() as db:
@@ -67,6 +69,6 @@ def test_trends_database_persistence(tmp_path):
 
     # Simula reinício sem o arquivo local
     svc2 = TrendService(path=str(tmp_path / "inexistente.json"))
-    assert "2026-11-02" in svc2.data
-    assert "destinos nordeste" in svc2.data["2026-11-02"]
+    assert today_key in svc2.data
+    assert "destinos nordeste" in svc2.data[today_key]
 
