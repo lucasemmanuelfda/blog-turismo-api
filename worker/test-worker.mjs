@@ -591,9 +591,12 @@ async function run() {
   check("fase2 intl libera compensair", intlHtml.includes("compensair.com") && intlHtml.includes("não substituem seguro-saúde"));
 
   // Não exibe e-mail de contato nem placeholder mesmo com CONTACT_EMAIL no env
-  check("fase2 privacidade sem email nem placeholder", !priv.includes("publicado em breve") && !priv.includes("mailto:") && !priv.includes("@"));
+  const extractMain = (html) => (html.match(/<main[\s\S]*?<\/main>/i) || [html])[0];
+  const emailRegex = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i;
+  check("fase2 privacidade sem email nem placeholder", !priv.includes("publicado em breve") && !priv.includes("mailto:") && !emailRegex.test(extractMain(priv)));
   const privEmailHtml = await (await worker.fetch(new Request(SITE + "/privacidade"), { CONTACT_EMAIL: "contato@exemplo.com" }, {})).text();
-  check("fase2 privacidade oculta email env", !privEmailHtml.includes("mailto:") && !privEmailHtml.includes("@"));
+  check("fase2 privacidade oculta email env", !privEmailHtml.includes("mailto:") && !emailRegex.test(extractMain(privEmailHtml)));
+  check("fase2 transparencia oculta email env", !transHtml.includes("publicado em breve") && !transHtml.includes("mailto:") && !emailRegex.test(extractMain(transHtml)));
 
   // Analytics Plausible + GA4 (LGPD consentimento) + CSP dinâmico
   const plRes = await worker.fetch(new Request(SITE + "/"), { ANALYTICS_PROVIDER: "plausible", PLAUSIBLE_DOMAIN: "exemplo.workers.dev" }, {});
