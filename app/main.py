@@ -9,7 +9,7 @@ from app import models
 from app.config import get_settings
 from app.database import Base, engine, migrate, get_db
 from sqlalchemy import text
-from app.routers import auth, categories, generate, posts
+from app.routers import auth, categories, generate, newsletter, posts
 from app import scheduler as scheduler_module
 
 logging.basicConfig(level=logging.INFO)
@@ -54,6 +54,7 @@ app.include_router(posts.router)
 app.include_router(categories.router)
 app.include_router(generate.router)
 app.include_router(auth.router)
+app.include_router(newsletter.router)
 
 
 @app.api_route("/", methods=["GET", "HEAD"])

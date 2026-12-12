@@ -13,6 +13,14 @@
  * Deploy: `wrangler deploy` (ou via GitHub Actions em .github/workflows/atualizar-blog.yml).
  */
 
+import {
+  HOTEL_BOOKING_ENABLED,
+  injectContextualAffiliates,
+  renderHotelBookingBlock,
+  renderSummaryBookingBox,
+  renderWhiteLabelSlot,
+} from "./affiliates.js";
+
 const API_BASE_URL = "https://blog-turismo-api.onrender.com";
 
 // Sessão do painel admin: nome do cookie + prefixo de rota das ações.
@@ -37,40 +45,93 @@ const POST_CACHE = { "Cache-Control": "public, max-age=3600, s-maxage=3600, stal
 // Scripts de terceiros entram por lista explícita: cada um abaixo abre só o
 // próprio domínio no CSP (script-src/connect-src), nada de 'unsafe-inline'.
 
-// Cloudflare Web Analytics (sem cookies). Preencha o token do painel para ativar.
+const cspList = (extra) => ["'self'", ...extra.filter(Boolean)].join(" ");
+
+// Cloudflare Web Analytics (sem cookies). Preencha o token do painel ou env para ativar.
 const CF_BEACON_TOKEN = "";
 
-// Travelpayouts Drive: monetiza links automaticamente. O loader é inline (hash fixado no CSP
-// abaixo); carregado sob primeira interação humana (scroll, toque, cursor) para não acionar
-// bloqueio do robots.txt do emrld.ltd durante a inspeção de crawlers e Googlebot.
+// Travelpayouts Drive: monetiza links automaticamente. O loader é inline (hash calculado no CSP);
+// carrega uma única vez por página após aceite LGPD ("tp-consent" === "granted") e antes do
+// primeiro clique relevante do visitante (sem carregar para crawlers ou sem consentimento).
 const DRIVE_SRC = "https://emrld.ltd/NTc0Nzcw.js?t=574770";
-export const DRIVE_INLINE = `(function(){var l=0;function n(){if(l)return;l=1;["scroll","pointerdown","touchstart","keydown","mousemove"].forEach(function(e){window.removeEventListener(e,n,{capture:true,passive:true})});var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.src="${DRIVE_SRC}";document.head.appendChild(s)}["scroll","pointerdown","touchstart","keydown","mousemove"].forEach(function(e){window.addEventListener(e,n,{capture:true,passive:true})})})();`;
-export const DRIVE_HASH = "sha256-Xc3q4P4pFQyQKb8PuSgQpo6teVXGe7Y8n8ZK0AFm47U=";
+function makeDriveInline(src) {
+  return `(function(){var ck="tp-consent",u=${JSON.stringify(src)};function l(){if(window.__driveLoaded||document.querySelector('script[data-tp-drive="1"]'))return;window.__driveLoaded=1;var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.dataset.tpDrive="1";s.src=u;document.head.appendChild(s)}try{if(localStorage.getItem(ck)==="granted"){l();return}}catch(e){}window.addEventListener("tp:consent-granted",l,{once:true})})();`;
+}
+export const DRIVE_INLINE = makeDriveInline(DRIVE_SRC);
+export const DRIVE_HASH = "sha256-/KLQ4ADEhE4+cIfl5TaiZnnkj4Z/ktQIRW28vtMuaeY=";
 
-// Travelpayouts White Label: metasearch de voos. O loader é inline (hash fixado no CSP
-// abaixo); vazio desliga o script e os containers. O hash cobre o texto exato de
-// WIDGET_INLINE — conferido pelo check "csp widget hash" no test-worker.mjs.
-export const WIDGET_INLINE = "";
-export const WIDGET_HASH = "";
-
-// Alternância manual de tema claro/escuro. Script inline com hash no CSP (como o
-// widget). Sem JS, o CSS segue a preferência do sistema; com JS, data-theme vence.
+// Alternância manual de tema claro/escuro. Script inline com hash no CSP.
+// Sem JS, o CSS segue a preferência do sistema; com JS, data-theme vence.
 export const THEME_INLINE = `(function(){var k="tp-tema",r=document.documentElement;try{var s=localStorage.getItem(k);if(s)r.dataset.theme=s}catch(e){}function u(){var b=document.getElementById("tema");if(!b)return;var d=r.dataset.theme==="dark"||(!r.dataset.theme&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);b.textContent=d?"Modo claro":"Modo escuro";b.onclick=function(){var n=d?"light":"dark";r.dataset.theme=n;try{localStorage.setItem(k,n)}catch(e){}u()}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",u)}else{u()}})();`;
 export const THEME_HASH = "sha256-aejoEmEiApCSMeJkvrNkMjycpRAGfEps4xH4XThsfQM=";
 
-const cspList = (extra) => ["'self'", ...extra.filter(Boolean)].join(" ");
-const CSP = `default-src 'self'; img-src * data:; media-src *; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; upgrade-insecure-requests; script-src ${cspList([
-  CF_BEACON_TOKEN && "https://static.cloudflareinsights.com",
-  DRIVE_SRC && "https://emrld.ltd",
+function getDriveSrc(env) {
+  const custom = String(env?.TRAVELPAYOUTS_DRIVE_SRC || "").trim();
+  return custom.startsWith("https://") ? custom : DRIVE_SRC;
+}
+
+function getDriveInline(env) {
+  const src = getDriveSrc(env);
+  return src === DRIVE_SRC ? DRIVE_INLINE : makeDriveInline(src);
+}
+
+function safeOrigin(rawUrl) {
+  if (!rawUrl) return "";
+  try {
+    return new URL(String(rawUrl).trim()).origin;
+  } catch {
+    return "";
+  }
+}
+
+const cspCache = new Map();
+
+async function sha256Token(scriptText) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(scriptText));
+  const bytes = new Uint8Array(digest);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return `'sha256-${btoa(bin)}'`;
+}
+
+function resolveAnalyticsProvider(env = {}) {
+  const explicit = String(env?.ANALYTICS_PROVIDER || "").trim().toLowerCase();
+  if (explicit) return explicit;
+  if (String(env?.GA4_MEASUREMENT_ID || "").trim()) return "ga4";
+  if (String(env?.PLAUSIBLE_DOMAIN || "").trim()) return "plausible";
+  return "cf";
+}
+
+function buildStaticCsp(env = {}, hashTokens = []) {
+  const provider = resolveAnalyticsProvider(env);
+  const cfToken = String(env?.CF_BEACON_TOKEN || CF_BEACON_TOKEN || "").trim();
+  const plausibleDomain = String(env?.PLAUSIBLE_DOMAIN || "").trim();
+  const gaId = String(env?.GA4_MEASUREMENT_ID || "").trim();
+  const driveOrigin = safeOrigin(getDriveSrc(env));
+  const wlOrigin = safeOrigin(env?.TRAVELPAYOUTS_WHITELABEL_URL);
+
+  const scriptSrc = cspList([
+    driveOrigin,
+    provider === "cf" && cfToken && "https://static.cloudflareinsights.com",
+    provider === "plausible" && plausibleDomain && "https://plausible.io",
+    provider === "ga4" && gaId && "https://www.googletagmanager.com",
+    ...hashTokens,
+  ]);
+  const connectSrc = cspList([
+    driveOrigin,
+    wlOrigin,
+    provider === "cf" && cfToken && "https://cloudflareinsights.com",
+    provider === "plausible" && plausibleDomain && "https://plausible.io",
+    provider === "ga4" && gaId && "https://www.google-analytics.com https://analytics.google.com",
+  ]);
+  const frameSrc = wlOrigin ? wlOrigin : "'none'";
+  return `default-src 'self'; img-src * data:; media-src *; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src ${frameSrc}; form-action 'self'; upgrade-insecure-requests; script-src ${scriptSrc}; connect-src ${connectSrc}`;
+}
+
+const CSP = buildStaticCsp({}, [
   DRIVE_INLINE && `'${DRIVE_HASH}'`,
-  WIDGET_INLINE && "https://tpemd.com",
-  WIDGET_INLINE && `'${WIDGET_HASH}'`,
   THEME_INLINE && `'${THEME_HASH}'`,
-])}; connect-src ${cspList([
-  CF_BEACON_TOKEN && "https://cloudflareinsights.com",
-  DRIVE_SRC && "https://emrld.ltd",
-  WIDGET_INLINE && "https://tpemd.com",
-])}`;
+]);
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy": CSP,
@@ -83,6 +144,30 @@ const SECURITY_HEADERS = {
 
 function secured(extra = {}) {
   return { ...SECURITY_HEADERS, ...extra };
+}
+
+async function buildSecurityHeaders(env = {}, extra = {}, inlineScripts = []) {
+  const provider = resolveAnalyticsProvider(env);
+  const key = [
+    provider,
+    String(env?.CF_BEACON_TOKEN || ""),
+    String(env?.PLAUSIBLE_DOMAIN || ""),
+    String(env?.GA4_MEASUREMENT_ID || ""),
+    getDriveSrc(env),
+    String(env?.TRAVELPAYOUTS_WHITELABEL_URL || ""),
+    ...inlineScripts,
+  ].join("|");
+  let csp = cspCache.get(key);
+  if (!csp) {
+    const hashTokens = [];
+    for (const s of inlineScripts) {
+      if (s) hashTokens.push(await sha256Token(s));
+    }
+    csp = buildStaticCsp(env, hashTokens);
+    if (cspCache.size > 64) cspCache.clear();
+    cspCache.set(key, csp);
+  }
+  return { ...SECURITY_HEADERS, "Content-Security-Policy": csp, ...extra };
 }
 
 function esc(s) {
@@ -128,18 +213,44 @@ function cleanImageUrl(u) {
 // arquivos da Commons (pedir 640/800 arbitrários devolve 400), ~40% menor que o 1280px.
 const THUMB_W = 960;
 
-// Rebaixa thumbs do Wikimedia de qualquer largura para THUMB_W mantendo formato e host.
-// Converte uploads crus para thumbnails 960px oficiais para evitar erro 429 de hotlink.
-function thumb(u) {
+// Rebaixa thumbs do Wikimedia de qualquer largura para width mantendo formato e host.
+// Converte uploads crus para thumbnails oficiais para evitar erro 429 de hotlink.
+function thumb(u, width = THUMB_W) {
   const s = String(u || "");
   if (/^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/commons\/thumb\//.test(s)) {
-    return s.replace(/\d+px-([^/]+)$/, `${THUMB_W}px-$1`);
+    return s.replace(/\d+px-([^/]+)$/, `${width}px-$1`);
   }
   const m = s.match(/^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/commons\/([0-9a-f]\/[0-9a-f]{2}\/([^/?#]+))/i);
   if (m) {
-    return `https://thumb.wikimedia.org/wikipedia/commons/thumb/${m[1]}/${THUMB_W}px-${m[2]}`;
+    return `https://thumb.wikimedia.org/wikipedia/commons/thumb/${m[1]}/${width}px-${m[2]}`;
   }
   return s;
+}
+
+function imgSrcsetAttr(u) {
+  const clean = cleanImageUrl(u);
+  if (!/^https:\/\/(?:upload|thumb)\.wikimedia\.org\/wikipedia\/commons\//i.test(clean)) {
+    return "";
+  }
+  return ` srcset="${esc(thumb(clean, 480))} 480w, ${esc(thumb(clean, 960))} 960w, ${esc(thumb(clean, 1200))} 1200w" sizes="(max-width: 768px) 100vw, 760px"`;
+}
+
+function parseUtcDate(s) {
+  if (!s) return null;
+  const str = String(s).trim();
+  const iso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(str) ? str + "Z" : str;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function formatDatePt(s) {
+  const d = parseUtcDate(s);
+  return d ? d.toLocaleDateString("pt-BR") : "";
+}
+
+function formatDateTimePt(s) {
+  const d = parseUtcDate(s);
+  return d ? d.toLocaleString("pt-BR") : "";
 }
 
 // ---------- Markdown → HTML (SSR, sem JS) ----------
@@ -153,17 +264,38 @@ function slugify(s) {
     .replace(/^-+|-+$/g, "");
 }
 
-function mdToHtml(md, toc) {
+const RAW_FILENAME_ALT_RE = /^(?:\d+px-|img[-_]?|dsc[-_]?)?.*\.(?:jpe?g|png|webp|gif|svg|tiff?)$/i;
+
+function descriptiveAlt(alt, postTitle) {
+  const clean = String(alt || "").trim();
+  if (!clean || RAW_FILENAME_ALT_RE.test(clean)) {
+    return postTitle ? `Foto ilustrativa de ${postTitle}` : "Foto ilustrativa do destino";
+  }
+  return clean;
+}
+
+function renderFigureHtml(alt, rawSrc, postTitle) {
+  const cleanSrc = cleanImageUrl(rawSrc);
+  const finalSrc = thumb(cleanSrc);
+  const safeAlt = descriptiveAlt(alt, postTitle);
+  const isWiki = /wikimedia\.org/i.test(cleanSrc);
+  const captionText = safeAlt + (isWiki ? " · Crédito: Wikimedia Commons" : "");
+  return `<figure class="img"><img src="${esc(finalSrc)}"${imgSrcsetAttr(cleanSrc)} alt="${esc(safeAlt)}" width="960" height="540" loading="lazy" decoding="async" /><figcaption class="small text-body-secondary mt-2">${esc(captionText)}</figcaption></figure>`;
+}
+
+function mdToHtml(md, toc, postTitle = "") {
   if (!md) return "";
   const lines = md.replace(/\r\n/g, "\n").split("\n");
   const out = [];
   const usedIds = new Set();
+  const normTitle = slugify(postTitle);
   let i = 0;
 
   const inlineSafe = (s) =>
     esc(s)
       .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, ($0, alt, src) => {
-        return `<img src="${esc(thumb(cleanImageUrl(src)))}" alt="${esc(alt || "foto")}" width="1200" height="675" loading="lazy" decoding="async" />`;
+        const cleanSrc = cleanImageUrl(src);
+        return `<img src="${esc(thumb(cleanSrc))}"${imgSrcsetAttr(cleanSrc)} alt="${esc(descriptiveAlt(alt, postTitle))}" width="960" height="540" loading="lazy" decoding="async" />`;
       })
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/\*(.+?)\*/g, "<em>$1</em>")
@@ -171,15 +303,32 @@ function mdToHtml(md, toc) {
 
   while (i < lines.length) {
     const l = lines[i];
-    const img = l.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+    const img = l.match(/^!\[([^\]]*)\]\(([^)]+)\)\s*$/);
     if (img) {
-      out.push(`<figure class="img"><img src="${esc(thumb(cleanImageUrl(img[2])))}" alt="${esc(img[1] || "foto")}" width="1200" height="675" loading="lazy" decoding="async" /></figure>`);
+      out.push(renderFigureHtml(img[1], img[2], postTitle));
+      i++;
+      continue;
+    }
+    // Separador Markdown literal --- / *** / ___
+    if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(l)) {
+      const prevOut = out.length ? out[out.length - 1] : "";
+      const nextLine = lines.slice(i + 1).find((x) => x.trim() !== "") || "";
+      if (prevOut && prevOut !== "<hr>" && !/^#{1,6}\s+/.test(nextLine)) {
+        out.push("<hr>");
+      }
       i++;
       continue;
     }
     const h = l.match(/^(#{1,6})\s+(.*)$/);
     if (h) {
-      const lvl = h[1].length;
+      let lvl = h[1].length;
+      if (lvl === 1) {
+        if (normTitle && slugify(h[2]) === normTitle) {
+          i++;
+          continue;
+        }
+        lvl = 2; // Garante um único <h1> por página
+      }
       const text = inlineSafe(h[2]);
       if (lvl === 2 && toc) {
         let id = slugify(h[2]);
@@ -217,7 +366,7 @@ function mdToHtml(md, toc) {
       out.push(`<ol>${items.join("")}</ol>`);
       continue;
     }
-    // Tabela Markdown: linha que inicia e termina com | seguida por separador
+    // Tabela Markdown: reconstrói mesmo se houver imagem intercalada entre linhas
     if (
       l.trim().startsWith("|") &&
       l.trim().endsWith("|") &&
@@ -228,14 +377,36 @@ function mdToHtml(md, toc) {
       const headers = headerLine.split("|").slice(1, -1).map((c) => inlineSafe(c.trim()));
       i += 2;
       const rows = [];
-      while (i < lines.length && lines[i].trim().startsWith("|") && lines[i].trim().endsWith("|")) {
-        const cells = lines[i].split("|").slice(1, -1).map((c) => inlineSafe(c.trim()));
-        rows.push(cells);
-        i++;
+      const deferredFigures = [];
+      while (i < lines.length) {
+        const cur = lines[i].trim();
+        if (cur.startsWith("|") && cur.endsWith("|")) {
+          const cells = lines[i].split("|").slice(1, -1).map((c) => inlineSafe(c.trim()));
+          rows.push(cells);
+          i++;
+          continue;
+        }
+        const inlineImg = cur.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        if (inlineImg) {
+          const hasMoreRows = lines.slice(i + 1, i + 4).some((nl) => nl.trim().startsWith("|") && nl.trim().endsWith("|"));
+          if (hasMoreRows) {
+            deferredFigures.push(renderFigureHtml(inlineImg[1], inlineImg[2], postTitle));
+            i++;
+            continue;
+          }
+        }
+        if (cur === "" && i + 1 < lines.length && lines[i + 1].trim().startsWith("|")) {
+          i++;
+          continue;
+        }
+        break;
       }
       const thead = `<thead><tr>${headers.map((h) => `<th>${h}</th>`).join("")}</tr></thead>`;
       const tbody = `<tbody>${rows.map((r) => `<tr>${r.map((c) => `<td>${c}</td>`).join("")}</tr>`).join("")}</tbody>`;
       out.push(`<div class="table-responsive my-4"><table class="table table-striped table-hover mb-0">${thead}${tbody}</table></div>`);
+      if (deferredFigures.length) {
+        out.push(...deferredFigures);
+      }
       continue;
     }
     // Citação (blockquote)
@@ -252,7 +423,7 @@ function mdToHtml(md, toc) {
       i++;
       continue;
     }
-    // Parágrafo (aplica markdown bastando: ** * [links] [img] )
+    // Parágrafo (aplica markdown inline: ** * [links] [img] )
     out.push(`<p>${inlineSafe(l)}</p>`);
     i++;
   }
@@ -262,15 +433,18 @@ function mdToHtml(md, toc) {
 // ---------- Layout (CSS inline, sem dependência de CDN) ----------
 
 function publicNav() {
-  return `<nav class="navbar navbar-dark blognav sticky-top py-3" aria-label="Navegação principal">
+  return `<nav class="navbar navbar-dark blognav sticky-top py-3" aria-label="Navegação principal" data-tp-skip="1">
   <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
     <div class="d-flex align-items-center gap-3">
       <a class="navbar-brand fw-bold" href="/">Blog Turismo</a>
       <span class="navbar-text small opacity-75">Destinos, roteiros e dicas de viagem.</span>
     </div>
-    <div class="d-flex align-items-center gap-2">
+    <div class="d-flex flex-wrap align-items-center gap-2">
       <a class="nav-link small fw-semibold" href="/">Roteiros</a>
+      <a class="nav-link small fw-semibold" href="/categorias">Categorias</a>
+      <a class="nav-link small fw-semibold" href="/buscar">Buscar</a>
       <a class="nav-link small fw-semibold" href="/sobre">Sobre</a>
+      <a class="nav-link small fw-semibold" href="/transparencia">Transparência</a>
       <button id="tema" class="btn btn-sm btn-outline-light" type="button" aria-label="Alternar tema claro-escuro">Modo escuro</button>
     </div>
   </div>
@@ -293,8 +467,12 @@ function page(t) {
   const preload = ogImage ? `<link rel="preload" as="image" fetchpriority="high" href="${esc(ogImage)}">` : "";
   const canonical = t.canonical || (t.admin ? t.origin + ADMIN_ROOT : t.origin + "/");
   const robots = t.robots || "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1";
-  const gscMeta = GOOGLE_SITE_VERIFICATION
-    ? `<meta name="google-site-verification" content="${esc(GOOGLE_SITE_VERIFICATION)}">`
+  const gscToken = String(t.gscToken !== undefined ? t.gscToken : GOOGLE_SITE_VERIFICATION).trim();
+  const gscMeta = gscToken
+    ? `<meta name="google-site-verification" content="${esc(gscToken)}">`
+    : "";
+  const articleMeta = (t.type === "article" && t.post)
+    ? `${t.post.published_at ? `\n<meta property="article:published_time" content="${esc(t.post.published_at)}">` : ""}${(t.post.updated_at || t.post.published_at) ? `\n<meta property="article:modified_time" content="${esc(t.post.updated_at || t.post.published_at)}">` : ""}`
     : "";
   const nav = t.admin ? adminNav() : publicNav();
   return `<!doctype html>
@@ -318,7 +496,9 @@ ${preload}
 <meta property="og:site_name" content="Blog Turismo">
 <meta property="og:title" content="${esc(t.ogTitle || t.title)}">
 <meta property="og:description" content="${esc(t.desc)}">
-<meta property="og:url" content="${esc(canonical)}">
+<meta property="og:url" content="${esc(canonical)}">${articleMeta}
+<meta name="twitter:title" content="${esc(t.ogTitle || t.title)}">
+<meta name="twitter:description" content="${esc(t.desc)}">
 ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="675">
@@ -443,7 +623,7 @@ blockquote p:last-child{margin-bottom:0}
 .btn-outline-danger{color:#dc3545;border-color:#dc3545}.btn-outline-danger:hover{background:#dc3545;color:#fff}
 .btn-outline-light{color:#fff;border-color:rgba(255,255,255,.45);background:rgba(255,255,255,.08)}.btn-outline-light:hover{background:rgba(255,255,255,.2);color:#fff}
 .btn-sm{padding:.34rem .72rem;font-size:.86em}
-.badge{display:inline-flex;align-items:center;padding:.42em .75em;font-size:.75em;font-weight:600;letter-spacing:.02em;line-height:1.1;white-space:nowrap;border-radius:.5em}
+.badge{display:inline-flex;align-items:center;max-width:100%;overflow:hidden;text-overflow:ellipsis;padding:.42em .75em;font-size:.75em;font-weight:600;letter-spacing:.02em;line-height:1.1;white-space:nowrap;border-radius:.5em}
 .rounded-pill{border-radius:50rem}
 .text-bg-primary{background:var(--brand-1);color:#fff}
 .text-bg-secondary{background:var(--bs-tertiary-bg);color:var(--bs-body-color);border:1px solid var(--bs-card-border-color)}
@@ -549,7 +729,7 @@ html { scroll-padding-top: 84px; scroll-behavior: smooth; }
 .section-kicker::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--brand-1); display:inline-block; }
 .content { font-size:1.06rem; line-height:1.82; max-width:72ch; }
 .post-summary-box { background:var(--bs-tertiary-bg); border-left:4px solid var(--brand-1); padding:1.25rem 1.5rem; border-radius:.85rem; margin-bottom:2.25rem; font-size:1.06rem; line-height:1.7; }
-.content > p:first-of-type:not(:has(img))::first-letter { font-size:2.9em; float:left; margin:0.06em 0.14em 0 0; line-height:0.82; font-weight:800; color:var(--brand-1); }
+.content > p:first-of-type { font-size:1.11rem; line-height:1.78; }
 .related .post-card { transition:transform .2s ease, box-shadow .2s ease; }
 .related .post-card:hover { transform:translateY(-3px); box-shadow:var(--shadow-hover); }
 .cover-img { display:block; width:100%; aspect-ratio:16/9; object-fit:cover; background:var(--bs-tertiary-bg); }
@@ -588,17 +768,33 @@ code { white-space:pre-wrap; background:rgba(13,110,135,.1); padding:.15em .4em;
     scroll-behavior: auto !important;
   }
 }
+.aff-box { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.15rem 1.25rem; }
+.aff-disclosure { background:rgba(15,118,110,.06); border-left:3px solid var(--brand-1); padding:.65rem .9rem; border-radius:.5rem; }
+.wl-slot { min-height:280px; padding:1.15rem 1.25rem; background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); display:flex; flex-direction:column; justify-content:center; }
+.quick-summary { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.15rem 1.25rem; }
+.quick-summary-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:.75rem; }
+.author-box { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.15rem 1.25rem; }
+.newsletter-box { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.25rem; }
+.toc a.toc-active { background:var(--bs-card-bg); color:var(--brand-1); font-weight:700; }
+.d-lg-none { display:block; } .d-none { display:none; }
+@media (min-width:992px){ .d-lg-none{display:none!important} .d-lg-block{display:block!important} }
+.nav-link, .btn, .form-check-input { min-height:44px; }
+.btn-sm { min-height:44px; }
+.back-to-top { position:fixed; bottom:1.25rem; right:1.25rem; z-index:1040; box-shadow:var(--shadow-hover); }
+.back-to-top[hidden] { display:none!important; }
+.consent-bar { position:fixed; bottom:1rem; right:1rem; left:1rem; max-width:520px; margin-inline:auto; z-index:1060; background:var(--bs-card-bg); color:var(--bs-body-color); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1rem 1.15rem; box-shadow:var(--shadow-hover); }
+.consent-bar[hidden] { display:none!important; }
 hr { border:0; border-top:1px solid var(--bs-card-border-color); margin:2rem 0; opacity:0.6; }
 @media print {
-  .navbar, footer, .btn, .progress, .toc, .visually-hidden-focusable { display:none !important; }
+  .navbar, footer, .btn, .progress, .toc, .visually-hidden-focusable, .consent-bar, .back-to-top { display:none !important; }
   body { background:#fff !important; color:#000 !important; }
   .card { box-shadow:none !important; border:none !important; }
 }
 </style>
-${!t.admin && DRIVE_INLINE ? `<script>${DRIVE_INLINE}</script>` : ""}
-${!t.admin && WIDGET_INLINE ? `<script>${WIDGET_INLINE}</script>` : ""}
-${!t.admin && THEME_INLINE ? `<script>${THEME_INLINE}</script>` : ""}
-${!t.admin && CF_BEACON_TOKEN ? `<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon="${esc(JSON.stringify({ token: CF_BEACON_TOKEN }))}"></script>` : ""}
+${t.driveInline ? `<script>${t.driveInline}</script>` : ""}
+${t.themeInline ? `<script>${t.themeInline}</script>` : ""}
+${t.analyticsHead || ""}
+${t.analyticsRuntime ? `<script>${t.analyticsRuntime}</script>` : ""}
 </head>
 <body class="d-flex flex-column min-vh-100">
 <a class="visually-hidden-focusable" href="#principal">Pular para o conteúdo principal</a>
@@ -607,14 +803,85 @@ ${nav}
 <main id="principal" class="container py-4 flex-grow-1">
 ${t.body}
 </main>
-<footer class="footer text-center text-body-secondary small py-4 px-3">
+${t.admin ? "" : `<button id="back-to-top" type="button" class="btn btn-sm btn-primary back-to-top" aria-label="Voltar ao topo" hidden>↑ Topo</button>`}
+${t.consentBar || ""}
+<footer class="footer text-center text-body-secondary small py-4 px-3" data-tp-skip="1">
   <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
     <div><a class="link-body-emphasis fw-bold" href="/">Blog Turismo</a> · Conteúdo informativo atualizado todos os dias</div>
-    <div class="d-flex gap-3"><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a></div>
+    <div class="d-flex flex-wrap gap-3"><a class="link-secondary" href="/">Roteiros</a><a class="link-secondary" href="/categorias">Categorias</a><a class="link-secondary" href="/buscar">Buscar</a><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/transparencia">Transparência</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a></div>
   </div>
 </footer>
 </body>
 </html>`;
+}
+
+function buildAnalyticsConfig(env = {}, slug = "") {
+  const provider = resolveAnalyticsProvider(env);
+  const cfToken = String(env?.CF_BEACON_TOKEN || CF_BEACON_TOKEN || "").trim();
+  const plausibleDomain = String(env?.PLAUSIBLE_DOMAIN || "").trim();
+  const gaId = String(env?.GA4_MEASUREMENT_ID || "").trim();
+  const wlActive = Boolean(String(env?.TRAVELPAYOUTS_WHITELABEL_URL || "").trim());
+
+  let headTags = "";
+  if (provider === "cf" && cfToken) {
+    headTags = `<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon="${esc(JSON.stringify({ token: cfToken }))}"></script>`;
+  } else if (provider === "plausible" && plausibleDomain) {
+    headTags = `<script defer data-domain="${esc(plausibleDomain)}" src="https://plausible.io/js/script.js"></script>`;
+  }
+
+  const gaEnabled = provider === "ga4" && Boolean(gaId);
+  const consentLabel = gaEnabled
+    ? "Usamos medição opcional (GA4) e script de links de parceiros para manter o blog gratuito. Aceita ativar cookies e análise?"
+    : "Usamos script opcional de parceiros após o seu aceite (LGPD). Aceita ativar?";
+  const bodyHtml = `<div id="lgpd-consent" class="consent-bar" role="dialog" aria-label="Preferências de privacidade" hidden>
+  <p class="small mb-2">${consentLabel}</p>
+  <div class="d-flex gap-2">
+    <button type="button" class="btn btn-sm btn-primary" id="lgpd-accept">Aceitar</button>
+    <button type="button" class="btn btn-sm btn-outline-secondary" id="lgpd-decline">Recusar</button>
+  </div>
+</div>`;
+
+  const gaLoader = gaEnabled
+    ? `var gid=${JSON.stringify(gaId)};function loadGa(){if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
+    : `function loadGa(){}`;
+
+  const consentInit = `var ck="tp-consent";${gaLoader}try{var st=localStorage.getItem(ck);if(st==="granted"){loadGa()}else if(!st){var b=document.getElementById("lgpd-consent");if(b){b.hidden=false;var a=document.getElementById("lgpd-accept"),d=document.getElementById("lgpd-decline");if(a)a.onclick=function(){try{localStorage.setItem(ck,"granted")}catch(e){}b.hidden=true;loadGa();try{window.dispatchEvent(new Event("tp:consent-granted"))}catch(e){}};if(d)d.onclick=function(){try{localStorage.setItem(ck,"denied")}catch(e){}b.hidden=true}}}}catch(e){}`;
+
+  const wlInit = wlActive
+    ? `function mountWl(el){if(!el||el.dataset.wlLoaded)return;var src=el.dataset.wlSrc;if(!src)return;el.dataset.wlLoaded="1";var fr=document.createElement("iframe");fr.src=src;fr.loading="lazy";fr.width="100%";fr.height="280";fr.style.cssText="border:0;border-radius:12px;margin-top:8px";fr.title="Buscador de viagens";el.appendChild(fr)}var wls=document.querySelectorAll("[data-wl-src]");if(wls.length){if("IntersectionObserver" in window){var io=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){mountWl(en.target);io.unobserve(en.target)}})},{rootMargin:"200px"});wls.forEach(function(el){io.observe(el)})}else{wls.forEach(mountWl)}}`
+    : "";
+
+  const uxInit = `var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}`;
+
+  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});if(typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug});if(f.matches("[data-track-newsletter]"))emit("newsletter_signup",{post:pSlug})});`;
+
+  const runtimeScript = `(function(){${trackInit}${consentInit}${wlInit}${uxInit}})();`;
+  return { headTags, bodyHtml, runtimeScript };
+}
+
+async function renderHtmlResponse(t, env = {}, extraHeaders = {}, status = 200) {
+  const driveInline = t.admin ? "" : getDriveInline(env);
+  const themeInline = t.admin ? "" : THEME_INLINE;
+  const analytics = t.admin ? { headTags: "", bodyHtml: "", runtimeScript: "" } : buildAnalyticsConfig(env, t.post?.slug || "");
+  const inlineScripts = [driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
+  const gscToken = env?.GOOGLE_SITE_VERIFICATION !== undefined
+    ? String(env.GOOGLE_SITE_VERIFICATION).trim()
+    : GOOGLE_SITE_VERIFICATION;
+  const html = page({
+    ...t,
+    gscToken,
+    driveInline,
+    themeInline,
+    analyticsHead: analytics.headTags,
+    analyticsRuntime: analytics.runtimeScript,
+    consentBar: analytics.bodyHtml,
+  });
+  const headers = await buildSecurityHeaders(
+    env,
+    { "Content-Type": "text/html; charset=utf-8", ...extraHeaders },
+    inlineScripts
+  );
+  return new Response(html, { status, headers });
 }
 
 // ---------- JSON-LD ----------
@@ -738,9 +1005,9 @@ function postJsonLd(a, origin = SITE_ORIGIN) {
       "keywords": (a.tags || []).map((tag) => String(tag).trim()).filter(Boolean).join(", ") || undefined,
       "mainEntityOfPage": { "@type": "WebPage", "@id": `${origin}/post/${a.slug}/` },
       "author": {
-        "@type": "Person",
-        "name": "Lucas Emmanuel",
-        "url": `${origin}/sobre`,
+        "@type": "Organization",
+        "name": "Blog Turismo",
+        "url": `${origin}/`,
       },
       "publisher": {
         "@type": "Organization",
@@ -782,18 +1049,35 @@ async function fetchWithRetry(url, options = {}, retries = 2) {
   }
 }
 
-async function fetchPosts(limit = 30, offset = 0) {
-  const u = `${API_BASE_URL}/posts?status=published&limit=${limit}&offset=${offset}`;
+async function fetchPosts(limit = 30, offset = 0, extraParams = {}) {
+  const qs = new URLSearchParams({ status: "published", limit: String(limit), offset: String(offset) });
+  for (const [k, v] of Object.entries(extraParams || {})) {
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      qs.set(k, String(v).trim());
+    }
+  }
+  const u = `${API_BASE_URL}/posts?${qs.toString()}`;
   const res = await fetchWithRetry(u, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error("API " + res.status);
   return res.json();
+}
+
+async function fetchCategories() {
+  try {
+    const res = await fetchWithRetry(`${API_BASE_URL}/categories`, { headers: { Accept: "application/json" } });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data) ? data : [];
+  } catch {
+    return [];
+  }
 }
 
 async function fetchAllPosts() {
   const all = [];
   let offset = 0;
   while (true) {
-    const batch = await fetchPosts(200, offset);
+    const batch = await fetchPosts(200, offset, { compact: "true" });
     all.push(...batch);
     if (batch.length < 200) break;
     offset += batch.length;
@@ -876,7 +1160,7 @@ function clearAdminCookie() {
 
 async function adminPosts(status, token) {
   try {
-    const res = await apiCall(`/posts?status=${status}&limit=50`, { token });
+    const res = await apiCall(`/posts?status=${status}&limit=50&compact=true`, { token });
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data) ? data : [];
@@ -891,19 +1175,30 @@ function slugTag(t) {
   return encodeURIComponent(String(t).toLowerCase().replace(/\s+/g, "-"));
 }
 
-function relatedBadge(post, badgeClass = "text-bg-secondary") {
-  const r = post && post.related_post;
-  if (!r) return "";
-  return `<a class="badge rounded-pill ${badgeClass} text-decoration-none" href="/post/${esc(r.slug)}/" title="Leia também">Leia também: ${esc(r.title)}</a>`;
+function formatTagLabel(tag) {
+  const s = String(tag || "").trim();
+  if (!s) return "";
+  return s.replace(/(^|\s)\S/g, (c) => c.toUpperCase());
+}
+
+function categoryDestinationBadge(post, badgeClass = "text-bg-secondary") {
+  const cat = post && post.category && post.category.name ? String(post.category.name).trim() : "";
+  const firstTag = Array.isArray(post?.tags) && post.tags.length ? formatTagLabel(post.tags[0]) : "";
+  const parts = [];
+  if (firstTag) parts.push(firstTag);
+  if (cat && cat.toLowerCase() !== firstTag.toLowerCase()) parts.push(cat);
+  const label = parts.length ? parts.join(" · ") : "Roteiros";
+  return `<span class="badge rounded-pill ${badgeClass}">${esc(label)}</span>`;
 }
 
 function cardsHtml(posts) {
   return posts.map((p) => {
     const img = p.cover_image
-      ? `<a class="d-block ratio ratio-16x9" href="/post/${esc(p.slug)}/" tabindex="-1" aria-hidden="true"><img class="cover-img object-fit-cover w-100" width="960" height="540" loading="lazy" src="${esc(thumb(cleanImageUrl(p.cover_image)))}" alt="" role="presentation" /></a>`
+      ? `<a class="d-block ratio ratio-16x9" href="/post/${esc(p.slug)}/" tabindex="-1" aria-hidden="true"><img class="cover-img object-fit-cover w-100" width="960" height="540" loading="lazy" decoding="async"${imgSrcsetAttr(p.cover_image)} src="${esc(thumb(cleanImageUrl(p.cover_image)))}" alt="" role="presentation" /></a>`
       : "";
-    const rel = relatedBadge(p);
-    const date = p.published_at ? `<time datetime="${esc(p.published_at)}">${new Date(p.published_at).toLocaleDateString("pt-BR")}</time>` : "";
+    const rel = categoryDestinationBadge(p);
+    const dateFmt = formatDatePt(p.published_at);
+    const date = dateFmt ? `<time datetime="${esc(p.published_at)}">${dateFmt}</time>` : "";
     return `<article class="col-md-6 col-lg-4">
       <div class="card post-card h-100 border-0 shadow-sm">
         ${img}
@@ -922,15 +1217,16 @@ function cardsHtml(posts) {
 }
 
 function heroHtml(p) {
-  const date = p.published_at ? `<time datetime="${esc(p.published_at)}">${new Date(p.published_at).toLocaleDateString("pt-BR")}</time>` : "";
+  const dateFmt = formatDatePt(p.published_at);
+  const date = dateFmt ? `<time datetime="${esc(p.published_at)}">${dateFmt}</time>` : "";
   return `<article class="card hero border-0 shadow-sm mb-5 overflow-hidden">
   <div class="row g-0">
     <div class="col-md-6 overflow-hidden">
-      <a class="d-block h-100" href="/post/${esc(p.slug)}/" tabindex="-1" aria-hidden="true"><img class="cover-img object-fit-cover w-100 h-100" width="1200" height="675" loading="eager" fetchpriority="high" src="${esc(thumb(cleanImageUrl(p.cover_image)))}" alt="" role="presentation" /></a>
+      <a class="d-block h-100" href="/post/${esc(p.slug)}/" tabindex="-1" aria-hidden="true"><img class="cover-img object-fit-cover w-100 h-100" width="1200" height="675" loading="eager" fetchpriority="high" decoding="async"${imgSrcsetAttr(p.cover_image)} src="${esc(thumb(cleanImageUrl(p.cover_image)))}" alt="" role="presentation" /></a>
     </div>
     <div class="col-md-6 d-flex flex-column justify-content-center p-4 p-md-5">
       <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
-        ${relatedBadge(p, "text-bg-primary") || `<span class="badge rounded-pill text-bg-primary">Turismo</span>`}
+        ${categoryDestinationBadge(p, "text-bg-primary")}
         ${date ? `<span class="small text-body-secondary">· ${date}</span>` : ""}
       </div>
       <h2 class="card-title h1 mb-3"><a class="text-decoration-none link-body-emphasis" href="/post/${esc(p.slug)}/">${esc(p.title)}</a></h2>
@@ -943,11 +1239,11 @@ function heroHtml(p) {
 
 const HOME_PAGE_SIZE = 5;
 
-async function home(request, origin, pageNum = 1) {
+async function home(request, origin, pageNum = 1, env = {}) {
   const p = Math.max(1, pageNum | 0);
   const posts = (async () => {
     try {
-      return await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE);
+      return await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
     } catch (e) {
       // Fallback: ainda renderiza a página mas com aviso
       return [];
@@ -982,8 +1278,8 @@ ${list.length ? `<div class="d-flex align-items-center mb-3">
 </div>
 <div class="row g-4 post-grid">${cardsHtml(grid)}</div>
 ${nav.length ? `<nav class="d-flex gap-2 justify-content-center mt-5" aria-label="Paginação">${nav.join("")}</nav>` : ""}` : `<p>Nenhum artigo publicado ainda.</p>`}`;
-  return new Response(
-    page({
+  return renderHtmlResponse(
+    {
       type: "website",
       title: p === 1 ? DEFAULT_TITLE : `Pág. ${p} — ${DEFAULT_TITLE}`,
       desc: DEFAULT_DESC,
@@ -992,8 +1288,9 @@ ${nav.length ? `<nav class="d-flex gap-2 justify-content-center mt-5" aria-label
       image: heroImage,
       body,
       jsonld: blogJsonLd(origin),
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8", ...PUB_CACHE }) }
+    },
+    env,
+    PUB_CACHE
   );
 }
 
@@ -1003,53 +1300,60 @@ const AMAZON_TAG = "blogturismo20-20";
 // Exportado para testes injetarem IDs temporários caso configurados.
 export const TRAVEL_AFFILIATES = { travelpayouts: "", booking: "" };
 
-// E-mail público de contato (LGPD / dúvidas). Preencha para exibir o link.
-const CONTACT_EMAIL = "";
-
-function contactLine() {
-  return CONTACT_EMAIL
-    ? `Para falar com a gente, escreva para <a href="mailto:${esc(CONTACT_EMAIL)}">${esc(CONTACT_EMAIL)}</a>.`
-    : "O canal de contato será publicado em breve nesta página.";
-}
-
-function legalPage(origin, path, title, desc, body) {
-  return new Response(
-    page({
+function legalPage(origin, path, title, desc, body, env = {}) {
+  return renderHtmlResponse(
+    {
       type: "website",
       title,
       desc,
       canonical: origin + path,
       origin,
       body,
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8", ...POST_CACHE }) }
+    },
+    env,
+    POST_CACHE
   );
 }
 
-function sobrePage(origin) {
+function sobrePage(origin, env = {}) {
   const body = `<h1>Sobre o Blog Turismo</h1>
 <p>O <strong>Blog Turismo</strong> publica todos os dias roteiros, dicas e guias de destinos para quem gosta de viajar — com foco em lugares do Brasil e do mundo que valem a viagem.</p>
 <p>Os textos são produzidos com apoio de ferramentas automatizadas de escrita e organizados por <strong>Lucas</strong>, que mantém o projeto, cuida dos temas e revisa o que vai ao ar. Nosso objetivo é informar de forma direta e útil, sem enrolação.</p>
-<p>Quando indicamos produtos ou serviços, deixamos claro: alguns links são de afiliado e podem gerar uma pequena comissão para o blog, sem custo extra para você.</p>
+<p>Quando indicamos produtos ou serviços, deixamos claro: alguns links são de afiliado e podem gerar uma pequena comissão para o blog, sem custo extra para você. Saiba mais em <a href="/transparencia">Transparência e Afiliados</a>.</p>
 <h2>Como o conteúdo é organizado</h2>
 <p>Cada artigo traz um roteiro ou destino com dicas práticas de quando ir, o que fazer e o que levar. A frequência de publicação é diária.</p>`;
-  return legalPage(origin, "/sobre", `Sobre — ${DEFAULT_TITLE}`, "Quem faz o Blog Turismo e como o conteúdo é produzido.", body);
+  return legalPage(origin, "/sobre", `Sobre — ${DEFAULT_TITLE}`, "Quem faz o Blog Turismo e como o conteúdo é produzido.", body, env);
 }
 
-function privacidadePage(origin) {
+function privacidadePage(origin, env = {}) {
   const body = `<h1>Política de Privacidade</h1>
 <p>Esta política explica como o Blog Turismo trata informações dos visitantes, em linha com a Lei Geral de Proteção de Dados (LGPD).</p>
 <h2>Cookies</h2>
-<p>Este site não usa cookies próprios de rastreamento nem de publicidade, e não identifica visitantes. O único cookie nosso é de sessão do painel administrativo (restrito à equipe).</p>
-<p>Para monetizar os links de parceiros (abaixo), carregamos um script da Travelpayouts que marca o link de afiliado. Ao clicar num link de parceiro, o site de destino pode gravar cookies próprios de atribuição, conforme as políticas dele.</p>
-<h2>Análises</h2>
-<p>Podemos usar estatísticas de acesso agregadas e sem cookies para entender quais conteúdos são úteis. Esses dados não identificam você individualmente.</p>
+<p>Este site não usa cookies próprios de rastreamento nem de publicidade por padrão, e não identifica visitantes. O único cookie próprio essencial é o de sessão do painel administrativo (restrito à equipe).</p>
+<p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
+<h2>Análises e consentimento (LGPD)</h2>
+<p>Por padrão, podemos usar estatísticas agregadas e sem cookies (Cloudflare Web Analytics ou Plausible). Tanto o script da Travelpayouts quanto análises opcionais com cookies (como GA4) aguardam o aceite explícito no aviso de privacidade antes do carregamento.</p>
 <h2>Links de afiliado</h2>
-<p>Alguns links levam a lojas e serviços parceiros (como Amazon). Ao comprar ou reservar por eles, o blog pode receber uma comissão <strong>sem nenhum custo adicional para você</strong>. O preço e as condições são os mesmos.</p>
+<p>Alguns links levam a lojas e serviços parceiros (como Amazon e parceiros Travelpayouts). Ao comprar ou reservar por eles, o blog pode receber uma comissão <strong>sem nenhum custo adicional para você</strong>. Como associado da Amazon, ganho com compras qualificadas.</p>
 <h2>Seus direitos (LGPD)</h2>
-<p>Como não coletamos dados pessoais de visitantes, normalmente não há dados a excluir. Ainda assim, você pode solicitar informações. ${contactLine()}</p>
+<p>Como não coletamos dados pessoais identificáveis por padrão, normalmente não há dados a excluir.</p>
 <p>Última atualização: ${new Date().toISOString().slice(0, 10)}.</p>`;
-  return legalPage(origin, "/privacidade", `Privacidade — ${DEFAULT_TITLE}`, "Como o Blog Turismo trata cookies, análises e links de afiliado.", body);
+  return legalPage(origin, "/privacidade", `Privacidade — ${DEFAULT_TITLE}`, "Como o Blog Turismo trata cookies, análises e links de afiliado.", body, env);
+}
+
+function transparenciaPage(origin, env = {}) {
+  const body = `<h1>Transparência e Divulgação de Afiliados</h1>
+<p>O <strong>Blog Turismo</strong> é mantido de forma independente e gratuita para o leitor. Parte do conteúdo contém links de afiliados para parceiros de viagem e lojas confiáveis.</p>
+<h2>Como funcionam os links</h2>
+<p>Quando você clica em um link comercial identificado com <code>rel="sponsored nofollow noopener"</code> e conclui uma compra ou reserva no site do parceiro, o blog recebe uma comissão de indicação <strong>sem custo extra para você</strong>.</p>
+<ul>
+  <li><strong>Amazon:</strong> Como associado da Amazon, ganho com compras qualificadas.</li>
+  <li><strong>Travelpayouts e parceiros de viagem:</strong> exibimos botões de reserva apenas para programas liberados na conta e com cobertura verificada para o destino do artigo.</li>
+</ul>
+<h2>Critério editorial</h2>
+<p>Parceiros comerciais não alteram recomendações editoriais, roteiros ou avaliações. Preços, taxas e disponibilidade mostrados nos artigos possuem data de referência e podem mudar sem aviso no site de cada fornecedor.</p>
+<p>Consulte também a nossa <a href="/privacidade">Política de Privacidade</a>.</p>`;
+  return legalPage(origin, "/transparencia", `Transparência e Afiliados — ${DEFAULT_TITLE}`, "Como o Blog Turismo usa links de afiliados com transparência editorial.", body, env);
 }
 
 const KIT_ITEMS = [
@@ -1074,28 +1378,104 @@ function kitHtml(post) {
       <div class="card h-100 border-0 shadow-sm">
         <div class="card-body p-3">
           <span class="badge rounded-pill text-bg-primary mb-2" aria-hidden="true">${i + 1}</span>
-          <h3 class="h6 mb-1"><a class="text-decoration-none link-body-emphasis" rel="sponsored nofollow noopener" href="${url}">${esc(item.name)}</a></h3>
+          <h3 class="h6 mb-1"><a class="text-decoration-none link-body-emphasis" rel="sponsored nofollow noopener" data-tp-skip="1" data-aff-program="amazon" data-aff-pos="kit" href="${url}">${esc(item.name)}</a></h3>
           ${item.note ? `<p class="small text-body-secondary mb-2">${esc(item.note)}</p>` : ""}
-          <a class="btn btn-sm btn-outline-primary w-100" rel="sponsored nofollow noopener" href="${url}">Ver na Amazon</a>
+          <a class="btn btn-sm btn-outline-primary w-100" rel="sponsored nofollow noopener" data-tp-skip="1" data-aff-program="amazon" data-aff-pos="kit" href="${url}">Ver na Amazon</a>
         </div>
       </div>
     </div>`;
     })
     .join("");
-  return `<section class="kit mt-5" aria-label="Kit recomendado para essa viagem">
+  return `<section class="kit mt-5" aria-label="Kit recomendado para essa viagem" data-tp-skip="1">
   <h2 class="h5 mb-1">Kit recomendado para essa viagem</h2>
-  <p class="text-body-secondary small mb-3">Alguns links desta página são de afiliado da Amazon. Se você comprar por eles, o blog ganha uma pequena comissão sem custo extra para você.</p>
+  <p class="text-body-secondary small mb-3">Como associado da Amazon, ganho com compras qualificadas. Alguns links desta página são de afiliado da Amazon e geram comissão sem custo extra para você.</p>
   <div class="row g-2">${items}</div>
+</section>`;
+}
+
+function parseStructuredMeta(post) {
+  let raw = post && post.structured_meta;
+  if (typeof raw === "string") {
+    try { raw = raw.trim() ? JSON.parse(raw) : {}; } catch { raw = {}; }
+  }
+  return raw && typeof raw === "object" ? raw : {};
+}
+
+function quickSummaryHtml(post, firstAnchorId = "") {
+  const sm = parseStructuredMeta(post);
+  const items = [];
+  if (sm.destination || sm.state) {
+    items.push(["Destino", [sm.destination, sm.state].filter(Boolean).join(" · ")]);
+  }
+  if (sm.duration) items.push(["Duração", sm.duration]);
+  if (sm.best_season) items.push(["Melhor época", sm.best_season]);
+  if (Array.isArray(sm.bases) && sm.bases.length) items.push(["Bases", sm.bases.slice(0, 3).join(", ")]);
+  if (sm.budget_estimate) {
+    const dt = sm.budget_collected_at ? ` (coleta: ${sm.budget_collected_at})` : "";
+    items.push(["Orçamento estimado", `${sm.budget_estimate}${dt} · valores podem variar`]);
+  }
+  if (typeof sm.needs_car === "boolean") {
+    items.push(["Precisa de carro?", sm.needs_car ? "Recomendado" : "Opcional"]);
+  }
+  if (!items.length) return "";
+  const grid = items
+    .map(([k, v]) => `<div><div class="small text-body-secondary">${esc(k)}</div><div class="fw-semibold small">${esc(v)}</div></div>`)
+    .join("");
+  const cta = firstAnchorId
+    ? `<a class="btn btn-sm btn-primary mt-3" href="#${esc(firstAnchorId)}">Ver roteiro passo a passo</a>`
+    : "";
+  return `<section class="quick-summary mb-4" aria-label="Resumo rápido da viagem" data-tp-skip="1">
+  <h2 class="h6 text-uppercase text-body-secondary mb-3">Resumo rápido</h2>
+  <div class="quick-summary-grid">${grid}</div>
+  ${cta}
+</section>`;
+}
+
+function authorBoxHtml(post) {
+  const sm = parseStructuredMeta(post);
+  const pubDate = formatDatePt(post.published_at);
+  const updDate = formatDatePt(post.updated_at);
+  const reviewer = String(sm.reviewer_name || "").trim();
+  if (!pubDate && !updDate && !reviewer) return "";
+  return `<section class="author-box mt-4" aria-label="Informações editoriais" data-tp-skip="1">
+  <div class="small text-body-secondary d-flex flex-wrap gap-3">
+    ${pubDate ? `<span>Publicado em ${esc(pubDate)}</span>` : ""}
+    ${updDate ? `<span>Atualizado em ${esc(updDate)}</span>` : ""}
+    ${reviewer ? `<span>Revisão: ${esc(reviewer)}</span>` : ""}
+  </div>
+</section>`;
+}
+
+function officialSourcesHtml(post) {
+  const sm = parseStructuredMeta(post);
+  const sources = Array.isArray(sm.official_sources) ? sm.official_sources.filter(Boolean) : [];
+  if (!sources.length) return "";
+  const list = sources
+    .slice(0, 6)
+    .map((s) => {
+      const str = String(s).trim();
+      if (/^https:\/\//i.test(str)) {
+        return `<li><a href="${esc(str)}" target="_blank" rel="nofollow noopener">${esc(str)}</a></li>`;
+      }
+      return `<li>${esc(str)}</li>`;
+    })
+    .join("");
+  return `<section class="mt-4 p-3 rounded-3" style="background:var(--bs-tertiary-bg);border:1px solid var(--bs-card-border-color);" aria-label="Fontes oficiais">
+  <h2 class="h6 mb-2">Fontes oficiais de referência</h2>
+  <ul class="small text-body-secondary mb-0">${list}</ul>
 </section>`;
 }
 
 function scientificReferencesHtml(post) {
   const title = (post.title || "").toLowerCase();
-  const tags = (post.tags || []).map(t => String(t).toLowerCase());
+  const tags = (post.tags || []).map((t) => String(t).toLowerCase());
+  const text = `${title} ${tags.join(" ")}`;
+  const isNature = /(trilha|montanha|altitude|ecoturismo|chapada|jalap|maranhenses|mergulho|noronha|floresta|amazonia|amazônia|pantanal|cachoeira|machu picchu|patag[oô]nia|c[aâ]nion)/.test(text);
+  if (!isNature) return "";
   const refs = [];
 
-  // 1. Alta Altitude e Montanha (Pico da Neblina, Agulhas Negras, São Joaquim, Andes)
-  if (title.includes("neblina") || title.includes("agulhas negras") || title.includes("altitude") || tags.some(t => t.includes("montanhismo") || t.includes("altitude"))) {
+  // 1. Alta Altitude e Montanha
+  if (/(neblina|agulhas negras|altitude|montanhismo|andes|machu picchu)/.test(text)) {
     refs.push({
       title: "Wilderness Medical Society Clinical Practice Guidelines for the Prevention and Treatment of Acute Altitude Illness",
       journal: "Wilderness & Environmental Medicine",
@@ -1105,8 +1485,8 @@ function scientificReferencesHtml(post) {
     });
   }
 
-  // 2. Trilhas, Clima Seco, Insolação e Esforço Físico (Chapada, Jalapão, Lençóis)
-  if (title.includes("chapada") || title.includes("jalap") || title.includes("seca") || title.includes("trilha") || title.includes("maranhenses")) {
+  // 2. Trilhas, Clima Seco, Insolação e Esforço Físico
+  if (/(chapada|jalap|seca|trilha|maranhenses)/.test(text)) {
     refs.push({
       title: "National Athletic Trainers' Association Position Statement: Fluid Replacement for the Physically Active & Exertional Heat Illnesses",
       journal: "Journal of Athletic Training",
@@ -1116,8 +1496,8 @@ function scientificReferencesHtml(post) {
     });
   }
 
-  // 3. Mergulho e Ambientes Marinhos (Noronha, litoral, ilhas)
-  if (title.includes("mergulho") || title.includes("noronha") || tags.some(t => t.includes("mergulho") || t.includes("praia"))) {
+  // 3. Mergulho e Ambientes Marinhos
+  if (/(mergulho|noronha)/.test(text)) {
     refs.push({
       title: "Flying After Diving: Guidelines and Recommendations from Divers Alert Network (DAN)",
       journal: "Undersea & Hyperbaric Medicine",
@@ -1127,7 +1507,7 @@ function scientificReferencesHtml(post) {
     });
   }
 
-  // 4. Ecoturismo Geral, Florestas e Destinos Silvestres (Mosquitos, carrapatos, profilaxia)
+  // 4. Ecoturismo Geral, Florestas e Destinos Silvestres
   refs.push({
     title: "CDC Yellow Book: Health Information for International Travel & Wilderness Travel Health",
     journal: "Centers for Disease Control and Prevention (CDC) / PubMed Bookshelf",
@@ -1149,58 +1529,104 @@ function scientificReferencesHtml(post) {
     <span class="badge rounded-pill text-bg-primary">Evidência Científica</span>
     <h2 class="h5 mb-0">Fontes & Referências Consultadas (PubMed / CDC)</h2>
   </div>
-  <p class="small text-body-secondary mb-3">Compromisso contra desinformação: as orientações de segurança, esforço e saúde deste roteiro são checadas com base na literatura científica biomédica internacional:</p>
+  <p class="small text-body-secondary mb-3">Orientações de segurança e saúde em áreas naturais com base na literatura científica biomédica:</p>
   <ul class="list-unstyled mb-0">${listItems}</ul>
 </section>`;
 }
 
-function travelHtml(post) {
-  const booking = TRAVEL_AFFILIATES.booking;
-  if (!booking) return "";
-  const dest = ((post.tags || [])[0] || post.title || "").trim();
-  const q = encodeURIComponent(dest);
-  return `<section class="kit mt-5" aria-label="Planeje a viagem">
-  <h2 class="h4 mb-1">Planeje a viagem</h2>
-  <p class="text-body-secondary small mb-3">Links de parceiros. Reservando por eles, o blog ganha uma pequena comissão sem custo extra para você.</p>
-  <div class="d-flex flex-wrap gap-2 mb-4">
-    <a class="btn btn-outline-primary" rel="sponsored nofollow noopener" href="https://www.booking.com/searchresults.html?aid=${encodeURIComponent(booking)}&ss=${q}">Ver hotéis em ${esc(dest)}</a>
-  </div>
-</section>`;
+// Hospedagem comercial controlada por HOTEL_BOOKING_ENABLED em affiliates.js.
+function travelHtml(post, env = {}) {
+  return renderHotelBookingBlock(post, env);
 }
 
-function relatedHtml(post) {
-  const r = post && post.related_post;
-  if (!r) return "";
-  const cover = r.cover_image
-    ? `<img class="cover-img w-100" loading="lazy" src="${esc(thumb(cleanImageUrl(r.cover_image)))}" alt="" role="presentation" />`
-    : "";
+function relatedHtml(post, extraPosts = []) {
+  const seen = new Set([post?.slug]);
+  const items = [];
+  if (post && post.related_post && post.related_post.slug) {
+    items.push(post.related_post);
+    seen.add(post.related_post.slug);
+  }
+  for (const cand of extraPosts || []) {
+    if (!cand || !cand.slug || seen.has(cand.slug)) continue;
+    seen.add(cand.slug);
+    items.push(cand);
+    if (items.length >= 3) break;
+  }
+  if (!items.length) return "";
+  const cards = items
+    .map((r) => {
+      const cover = r.cover_image
+        ? `<img class="cover-img w-100" width="960" height="540" loading="lazy" decoding="async"${imgSrcsetAttr(r.cover_image)} src="${esc(thumb(cleanImageUrl(r.cover_image)))}" alt="" role="presentation" />`
+        : "";
+      return `<div class="col-md-4">
+      <div class="card post-card h-100 border-0 shadow-sm overflow-hidden">
+        ${cover}
+        <div class="card-body d-flex flex-column">
+          <h3 class="h6 mb-2"><a class="text-decoration-none link-body-emphasis" href="/post/${esc(r.slug)}/">${esc(r.title)}</a></h3>
+          ${r.summary ? `<p class="card-text text-body-secondary small mb-3 flex-grow-1">${esc(r.summary)}</p>` : ""}
+          <a class="btn btn-sm btn-outline-primary align-self-start" href="/post/${esc(r.slug)}/">Ler artigo completo</a>
+        </div>
+      </div>
+    </div>`;
+    })
+    .join("");
   return `<section class="related mt-5" aria-label="Leia também">
   <h2 class="h4 mb-3">Leia também</h2>
-  <div class="card post-card border-0 shadow-sm overflow-hidden">
-    ${cover}
-    <div class="card-body">
-      <h3 class="h6 mb-2"><a class="text-decoration-none link-body-emphasis" href="/post/${esc(r.slug)}/">${esc(r.title)}</a></h3>
-      ${r.summary ? `<p class="card-text text-body-secondary small mb-0">${esc(r.summary)}</p>` : ""}
-      <a class="btn btn-sm btn-outline-primary mt-3" href="/post/${esc(r.slug)}/">Ler artigo completo</a>
-    </div>
-  </div>
+  <div class="row g-3">${cards}</div>
 </section>`;
 }
 
-
-function whatsappShareHtml(post, canonical) {
+function shareBarHtml(post, canonical, position = "bottom") {
   const shareText = encodeURIComponent(`${post.title} — Veja este roteiro: ${canonical}`);
   const waUrl = `https://api.whatsapp.com/send?text=${shareText}`;
-  return `<div class="whatsapp-share mt-4 p-4 text-center">
+  if (position === "top") {
+    return `<div class="d-flex flex-wrap align-items-center gap-2 mb-4" data-tp-skip="1">
+  <a class="btn btn-sm btn-whatsapp" target="_blank" rel="noopener noreferrer" href="${waUrl}">WhatsApp</a>
+  <button type="button" class="btn btn-sm btn-outline-secondary" data-copy-url="${esc(canonical)}">Copiar link</button>
+</div>`;
+  }
+  return `<div class="whatsapp-share mt-4 p-4 text-center" data-tp-skip="1">
   <p class="mb-2 fw-semibold">Gostou deste roteiro? Compartilhe com quem vai viajar com você!</p>
-  <a class="btn btn-whatsapp d-inline-flex align-items-center gap-2" target="_blank" rel="noopener noreferrer" href="${waUrl}">
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99-.001-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981z"/></svg>
-    Compartilhar no WhatsApp
-  </a>
+  <div class="d-flex flex-wrap justify-content-center gap-2">
+    <a class="btn btn-whatsapp d-inline-flex align-items-center gap-2" target="_blank" rel="noopener noreferrer" href="${waUrl}">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M.057 24l1.687-6.163c-1.041-1.804-1.588-3.849-1.587-5.946.003-6.556 5.338-11.891 11.893-11.891 3.181.001 6.167 1.24 8.413 3.488 2.245 2.248 3.481 5.236 3.48 8.414-.003 6.557-5.338 11.892-11.893 11.892-1.99-.001-3.951-.5-5.688-1.448l-6.305 1.654zm6.597-3.807c1.676.995 3.276 1.591 5.392 1.592 5.448 0 9.886-4.434 9.889-9.885.002-5.462-4.415-9.89-9.881-9.892-5.452 0-9.887 4.434-9.889 9.884-.001 2.225.651 3.891 1.746 5.634l-.999 3.648 3.742-.981z"/></svg>
+      Compartilhar no WhatsApp
+    </a>
+    <button type="button" class="btn btn-outline-secondary" data-copy-url="${esc(canonical)}">Copiar link</button>
+  </div>
 </div>`;
 }
 
-async function postPage(request, origin, slug, travelMarker) {
+function newsletterBoxHtml(slug = "", nlStatus = "") {
+  const alert = nlStatus === "ok"
+    ? `<div class="alert alert-success small mb-3" role="status">Inscrição confirmada! Obrigado por assinar.</div>`
+    : nlStatus === "erro"
+      ? `<div class="alert alert-danger small mb-3" role="alert">Informe um e-mail válido e marque o aceite LGPD.</div>`
+      : "";
+  return `<section class="newsletter-box mt-4" aria-label="Newsletter e checklist de viagem" data-tp-skip="1">
+  <h2 class="h5 mb-2">Receba roteiros e checklist gratuito de viagem</h2>
+  <ul class="small text-body-secondary mb-3">
+    <li>Checklist prático antes do embarque (documentos, clima e bagagem).</li>
+    <li>Novos guias de destinos sem spam.</li>
+  </ul>
+  ${alert}
+  <form method="post" action="/newsletter" data-track-newsletter="1">
+    <input type="hidden" name="source_slug" value="${esc(slug)}">
+    <div class="d-flex flex-wrap gap-2 mb-2">
+      <label class="visually-hidden" for="nl-email-${esc(slug || "home")}">Seu e-mail</label>
+      <input id="nl-email-${esc(slug || "home")}" class="form-control" style="max-width:340px" type="email" name="email" placeholder="seuemail@exemplo.com" required>
+      <button class="btn btn-primary" type="submit">Receber checklist</button>
+    </div>
+    <label class="d-flex align-items-center gap-2 small text-body-secondary">
+      <input class="form-check-input" type="checkbox" name="consent_lgpd" value="1" required>
+      <span>Aceito receber novidades do Blog Turismo conforme a <a href="/privacidade">Política de Privacidade (LGPD)</a>.</span>
+    </label>
+  </form>
+</section>`;
+}
+
+async function postPage(request, origin, slug, env = {}) {
+  const reqUrl = new URL(request.url);
   const resData = await fetchPost(slug);
   if (!resData) {
     return new Response("Artigo não encontrado", {
@@ -1216,49 +1642,73 @@ async function postPage(request, origin, slug, travelMarker) {
     });
   }
   const post = resData;
+  let extraRelated = [];
+  try {
+    extraRelated = await fetchPosts(6, 0, { compact: "true" });
+  } catch {
+    extraRelated = [];
+  }
   const title = post.meta_title || post.title || DEFAULT_TITLE;
   const desc = post.meta_description || post.summary || DEFAULT_DESC;
   const ogTitle = post.title;
   const canonical = `${origin}/post/${esc(post.slug)}/`;
-  const date = post.published_at ? `<time datetime="${esc(post.published_at)}">${new Date(post.published_at).toLocaleDateString("pt-BR")}</time>` : "";
+  const dateFmt = formatDatePt(post.published_at);
+  const date = dateFmt ? `<time datetime="${esc(post.published_at)}">${dateFmt}</time>` : "";
   const readTime = post.content
     ? Math.max(1, Math.round(post.content.split(/\s+/).length / 200))
     : null;
-  const tags = relatedBadge(post);
+  const tags = categoryDestinationBadge(post);
   const toc = [];
-  const content = mdToHtml(post.content, toc);
+  const rawContent = mdToHtml(post.content, toc, post.title || "");
+  const content = injectContextualAffiliates(rawContent, post, env);
+  const wlSlot = renderWhiteLabelSlot(post, env);
+  const summaryBooking = renderSummaryBookingBox(post, env);
   const kit = kitHtml(post);
+  const tocList = toc.map((t) => `<li><a href="#${esc(t.id)}" class="text-decoration-none">${esc(t.text)}</a></li>`).join("");
+  const tocMobileHtml = toc.length >= 2
+    ? `<details class="card toc toc-mobile d-lg-none mb-4 p-3" data-tp-skip="1"><summary class="fw-semibold">Sumário do roteiro</summary><ol class="list-unstyled small mb-0 mt-2 d-grid gap-1">${tocList}</ol></details>`
+    : "";
   const tocHtml = toc.length >= 2
-    ? `<nav class="card toc border-0 shadow-sm toc-sticky p-3" aria-label="Neste artigo"><p class="small text-uppercase text-body-secondary mb-2">Neste artigo</p><ol class="list-unstyled small mb-0 d-grid gap-2">${toc.map((t) => `<li><a href="#${esc(t.id)}" class="text-decoration-none">${esc(t.text)}</a></li>`).join("")}</ol></nav>`
+    ? `<nav class="card toc border-0 shadow-sm toc-sticky p-3 d-none d-lg-block" aria-label="Neste artigo" data-tp-skip="1"><p class="small text-uppercase text-body-secondary mb-2">Neste artigo</p><ol class="list-unstyled small mb-0 d-grid gap-2">${tocList}</ol></nav>`
     : "";
   const sidebarHtml = `<aside class="col-lg-4"><div class="sidebar-sticky d-flex flex-column gap-3">${tocHtml}${kit}</div></aside>`;
   const meta = `<div class="d-flex flex-wrap align-items-center gap-2 text-body-secondary small mb-3">${tags ? `<span class="d-flex gap-2">${tags}</span>` : ""}${date ? `<span>${date}</span>` : ""}${readTime ? `<span>· ${readTime} min de leitura</span>` : ""}</div>`;
+  const midCrumb = post.category && post.category.slug
+    ? `<li class="breadcrumb-item"><a href="/categoria/${esc(post.category.slug)}/">${esc(post.category.name)}</a></li>`
+    : (Array.isArray(post.tags) && post.tags[0]
+      ? `<li class="breadcrumb-item"><a href="/destino/${esc(slugTag(post.tags[0]))}/">${esc(formatTagLabel(post.tags[0]))}</a></li>`
+      : "");
 
   const cover = post.cover_image ? thumb(cleanImageUrl(post.cover_image)) : "";
   const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
   <li class="breadcrumb-item"><a href="/">Início</a></li>
+  ${midCrumb}
   <li class="breadcrumb-item active" aria-current="page">${esc(post.title)}</li>
 </ol></nav>
 <article class="post post-single">
   <div class="card border-0 shadow-sm overflow-hidden">
-    ${cover ? `<img class="cover-img w-100 post-cover" width="1200" height="675" loading="eager" fetchpriority="high" src="${esc(cover)}" alt="${esc(post.title)}" />` : ""}
+    ${cover ? `<img class="cover-img w-100 post-cover" width="1200" height="675" loading="eager" fetchpriority="high" decoding="async"${imgSrcsetAttr(post.cover_image)} src="${esc(cover)}" alt="${esc(post.title)}" />` : ""}
     <div class="card-body p-4 p-md-5">
       ${meta}
       <h1 class="h2 mb-4">${esc(post.title)}</h1>
+      ${shareBarHtml(post, canonical, "top")}
       ${post.summary ? `<div class="post-summary-box text-body-secondary"><strong>Resumo:</strong> ${esc(post.summary)}</div>` : ""}
+      ${quickSummaryHtml(post, toc[0]?.id || "")}
+      ${tocMobileHtml}
       <div class="row g-4 layout">
-        <div class="col-lg-8 content">${content}</div>
+        <div class="col-lg-8 content">${content}${wlSlot}${summaryBooking}${officialSourcesHtml(post)}${authorBoxHtml(post)}</div>
         ${sidebarHtml}
       </div>
-      ${relatedHtml(post)}
+      ${relatedHtml(post, extraRelated)}
       ${scientificReferencesHtml(post)}
-      ${travelHtml(post)}
-      ${whatsappShareHtml(post, canonical)}
+      ${travelHtml(post, env)}
+      ${shareBarHtml(post, canonical, "bottom")}
+      ${newsletterBoxHtml(post.slug, reqUrl.searchParams.get("nl") || "")}
     </div>
   </div>
 </article>`;
-  return new Response(
-    page({
+  return renderHtmlResponse(
+    {
       type: "article",
       title,
       desc,
@@ -1269,23 +1719,169 @@ async function postPage(request, origin, slug, travelMarker) {
       post,
       body,
       jsonld: postJsonLd(post, origin),
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8", ...POST_CACHE }) }
+    },
+    env,
+    POST_CACHE
   );
 }
 
-async function tagPage(request, origin, tag) {
-  const lower = tag.toLowerCase();
+async function searchPage(request, origin, env = {}) {
+  const reqUrl = new URL(request.url);
+  const q = String(reqUrl.searchParams.get("q") || "").trim();
+  let results = [];
+  if (q) {
+    try {
+      results = await fetchPosts(30, 0, { compact: "true", q });
+    } catch {
+      results = [];
+    }
+  }
+  const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
+  <li class="breadcrumb-item"><a href="/">Início</a></li>
+  <li class="breadcrumb-item active" aria-current="page">Buscar</li>
+</ol></nav>
+<h1 class="h2 mb-3">Buscar roteiros e destinos</h1>
+<form class="d-flex flex-wrap gap-2 mb-4" method="get" action="/buscar" data-track-search="1">
+  <label class="visually-hidden" for="busca-q">Buscar destino ou tema</label>
+  <input id="busca-q" class="form-control" style="max-width:420px" type="search" name="q" value="${esc(q)}" placeholder="Ex.: Gramado, Maceió, trilha, eSIM..." minlength="2">
+  <button class="btn btn-primary" type="submit">Buscar</button>
+</form>
+${q ? `<p class="small text-body-secondary mb-3">${results.length} resultado(s) para <strong>${esc(q)}</strong></p><div class="row g-4 post-grid">${results.length ? cardsHtml(results) : `<div class="col-12"><p class="text-body-secondary mb-0">Nenhum roteiro encontrado para esta busca.</p></div>`}</div>` : `<p class="text-body-secondary">Digite o nome de uma cidade, estado ou estilo de viagem para filtrar o acervo.</p>`}`;
+  return renderHtmlResponse(
+    {
+      type: "website",
+      title: q ? `Busca: ${q} — ${DEFAULT_TITLE}` : `Buscar — ${DEFAULT_TITLE}`,
+      desc: "Busque roteiros e guias práticos por destino ou tema.",
+      canonical: `${origin}/buscar`,
+      origin,
+      robots: "noindex, follow",
+      body,
+      jsonld: blogJsonLd(origin),
+    },
+    env,
+    PUB_CACHE
+  );
+}
+
+async function categoriesPage(request, origin, catSlug = "", env = {}) {
+  const categories = await fetchCategories();
+  let posts = [];
+  if (catSlug) {
+    try {
+      posts = await fetchPosts(30, 0, { compact: "true", category: catSlug });
+    } catch {
+      posts = [];
+    }
+  }
+  const activeCat = categories.find((c) => c.slug === catSlug);
+  const titleText = activeCat ? activeCat.name : "Categorias de viagem";
+  const catPills = categories
+    .map((c) => `<a class="btn btn-sm ${c.slug === catSlug ? "btn-primary" : "btn-outline-primary"}" href="/categoria/${esc(c.slug)}/">${esc(c.name)}</a>`)
+    .join("");
+  const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
+  <li class="breadcrumb-item"><a href="/">Início</a></li>
+  ${activeCat ? `<li class="breadcrumb-item"><a href="/categorias">Categorias</a></li><li class="breadcrumb-item active" aria-current="page">${esc(activeCat.name)}</li>` : `<li class="breadcrumb-item active" aria-current="page">Categorias</li>`}
+</ol></nav>
+<h1 class="h2 mb-3">${esc(titleText)}</h1>
+<div class="d-flex flex-wrap gap-2 mb-4">${catPills || `<span class="text-body-secondary small">Categorias em atualização.</span>`}</div>
+${catSlug ? `<div class="row g-4 post-grid">${posts.length ? cardsHtml(posts) : `<div class="col-12"><p class="text-body-secondary mb-0">Nenhum artigo publicado nesta categoria.</p></div>`}</div>` : ""}`;
+  const hasContent = catSlug ? posts.length > 0 : categories.length > 0;
+  return renderHtmlResponse(
+    {
+      type: "website",
+      title: `${titleText} — ${DEFAULT_TITLE}`,
+      desc: `Explore roteiros organizados em ${titleText}.`,
+      canonical: catSlug ? `${origin}/categoria/${esc(catSlug)}/` : `${origin}/categorias`,
+      origin,
+      robots: hasContent ? "index, follow" : "noindex, follow",
+      body,
+      jsonld: blogJsonLd(origin),
+    },
+    env,
+    hasContent ? PUB_CACHE : { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
+  );
+}
+
+async function destinationHubPage(request, origin, destSlug, env = {}) {
+  const pretty = destSlug.replace(/-/g, " ");
   let posts = [];
   try {
-    posts = await fetchPosts();
+    posts = await fetchPosts(50, 0, { compact: "true", tag: pretty });
+    if (!posts.length) {
+      posts = await fetchPosts(50, 0, { compact: "true" });
+    }
+  } catch {
+    posts = [];
+  }
+  const norm = destSlug.toLowerCase();
+  const filtered = posts.filter((p) => {
+    const inTags = (p.tags || []).some((t) => slugTag(String(t)) === norm || String(t).toLowerCase() === norm.replace(/-/g, " "));
+    const inSlug = String(p.slug || "").toLowerCase().includes(norm);
+    return inTags || inSlug;
+  });
+  const prettyTitle = pretty.charAt(0).toUpperCase() + pretty.slice(1);
+  const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
+  <li class="breadcrumb-item"><a href="/">Início</a></li>
+  <li class="breadcrumb-item active" aria-current="page">Destino: ${esc(prettyTitle)}</li>
+</ol></nav>
+<div class="d-flex flex-wrap align-items-center gap-2 mb-4">
+  <span class="badge rounded-pill text-bg-primary">Hub de destino</span>
+  <h1 class="h2 mb-0">Guia e roteiros: ${esc(prettyTitle)}</h1>
+</div>
+<div class="row g-4 post-grid">${filtered.length ? cardsHtml(filtered) : `<div class="col-12"><p class="text-body-secondary mb-0">Nenhum roteiro publicado para este destino ainda.</p></div>`}</div>`;
+  return renderHtmlResponse(
+    {
+      type: "website",
+      title: `Destino: ${prettyTitle} — ${DEFAULT_TITLE}`,
+      desc: `Roteiros e guias práticos sobre ${prettyTitle}.`,
+      canonical: filtered.length ? `${origin}/tag/${esc(slugTag(pretty))}/` : `${origin}/destino/${esc(slugTag(pretty))}/`,
+      origin,
+      robots: "noindex, follow",
+      body,
+      jsonld: blogJsonLd(origin),
+    },
+    env,
+    { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
+  );
+}
+
+async function newsletterAction(request, origin) {
+  const fd = await request.formData();
+  const email = String(fd.get("email") || "").trim();
+  const consent = Boolean(fd.get("consent_lgpd"));
+  const sourceSlug = String(fd.get("source_slug") || "").trim();
+  const backPath = sourceSlug ? `/post/${encodeURIComponent(sourceSlug)}/` : "/";
+  if (!consent || !email.includes("@")) {
+    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=erro` } });
+  }
+  try {
+    const res = await apiCall("/newsletter/subscribe", {
+      method: "POST",
+      body: { email, consent_lgpd: true, source_slug: sourceSlug },
+    });
+    const statusParam = res.ok ? "ok" : "erro";
+    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=${statusParam}` } });
+  } catch {
+    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=erro` } });
+  }
+}
+
+async function tagPage(request, origin, tag, env = {}) {
+  const pretty = tag.replace(/-/g, " ");
+  const lower = pretty.toLowerCase();
+  const rawLower = tag.toLowerCase();
+  let posts = [];
+  try {
+    posts = await fetchPosts(50, 0, { compact: "true", tag: pretty });
   } catch (e) {
     // Fallback: página renderizada mesmo sem API
   }
   const filtered = posts.filter((p) =>
-    (p.tags || []).some((t) => String(t).toLowerCase() === lower)
+    (p.tags || []).some((t) => {
+      const tl = String(t).toLowerCase();
+      return tl === lower || tl === rawLower || slugTag(tl) === rawLower;
+    })
   );
-  const pretty = tag.replace(/-/g, " ");
   const prettyTitle = pretty.charAt(0).toUpperCase() + pretty.slice(1);
   const desc = `Artigos sobre ${prettyTitle}.`;
   const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
@@ -1297,8 +1893,8 @@ async function tagPage(request, origin, tag) {
   <h1 class="h2 mb-0">Artigos: ${esc(prettyTitle)}</h1>
 </div>
 <div class="row g-4 post-grid">${filtered.length ? cardsHtml(filtered) : `<div class="col-12"><p class="text-body-secondary mb-0">Nenhum artigo publicado com essa tag ainda.</p></div>`}</div>`;
-  return new Response(
-    page({
+  return renderHtmlResponse(
+    {
       type: "website",
       title: `Artigos sobre ${prettyTitle} — ${DEFAULT_TITLE}`,
       desc,
@@ -1307,14 +1903,15 @@ async function tagPage(request, origin, tag) {
       body,
       robots: filtered.length ? "index, follow" : "noindex, follow",
       jsonld: blogJsonLd(origin),
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8", ...PUB_CACHE }) }
+    },
+    env,
+    filtered.length ? PUB_CACHE : { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
   );
 }
 
 // ---------- Painel admin (SSR, formulários sem JS) ----------
 
-function adminLoginPage(url) {
+function adminLoginPage(url, env = {}) {
   const erro = url.searchParams.get("erro");
   const body = `<div class="mx-auto" style="max-width:400px">
 ${erro ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>` : ""}
@@ -1336,8 +1933,8 @@ ${erro ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>` : ""}
   </div>
 </div>
 </div>`;
-  return new Response(
-    page({
+  return renderHtmlResponse(
+    {
       type: "website",
       title: `Painel — ${DEFAULT_TITLE}`,
       desc: "Painel administrativo do blog",
@@ -1345,8 +1942,8 @@ ${erro ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>` : ""}
       admin: true,
       robots: "noindex, nofollow",
       origin: url.origin,
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8" }) }
+    },
+    env
   );
 }
 
@@ -1358,7 +1955,7 @@ function postAdminRow(post) {
     ? `<span class="badge text-bg-success" title="ID: ${esc(post.ig_post_id)}">IG</span>`
     : "";
   const scheduledAt = post.scheduled_at
-    ? `<div class="small text-body-secondary">Agendado para ${esc(new Date(post.scheduled_at).toLocaleString("pt-BR"))}</div>`
+    ? `<div class="small text-body-secondary">Agendado para ${esc(formatDateTimePt(post.scheduled_at))}</div>`
     : "";
   return `<div class="list-group-item d-flex flex-wrap align-items-center gap-2">
   <div class="flex-grow-1">
@@ -1388,13 +1985,13 @@ function statusSection(title, badgeClass, posts) {
 </div>`;
 }
 
-async function adminDashboard(request, url) {
+async function adminDashboard(request, url, env = {}) {
   const token = readCookie(request, ADMIN_COOKIE);
-  if (!token) return adminLoginPage(url);
+  if (!token) return adminLoginPage(url, env);
   if (tokenExpired(token)) {
     const loginUrl = new URL(url);
     loginUrl.searchParams.set("erro", "Sessão expirada — entre novamente");
-    return adminLoginPage(loginUrl);
+    return adminLoginPage(loginUrl, env);
   }
   const msg = url.searchParams.get("msg");
   const erro = url.searchParams.get("erro");
@@ -1441,8 +2038,8 @@ ${statusSection("Publicados", "text-bg-success", published)}
 ${statusSection("Agendados", "text-bg-warning", scheduled)}
 ${statusSection("Rascunhos", "text-bg-secondary", drafts)}`;
 
-  return new Response(
-    page({
+  return renderHtmlResponse(
+    {
       type: "website",
       title: `Painel — ${DEFAULT_TITLE}`,
       desc: "Painel administrativo do blog",
@@ -1450,8 +2047,8 @@ ${statusSection("Rascunhos", "text-bg-secondary", drafts)}`;
       admin: true,
       robots: "noindex, nofollow",
       origin: url.origin,
-    }),
-    { headers: secured({ "Content-Type": "text/html; charset=utf-8" }) }
+    },
+    env
   );
 }
 
@@ -1585,6 +2182,18 @@ async function handleRoute(request, env, ctx, url, path, origin, method) {
     // Painel admin (login + ações por formulário)
     if (path === ADMIN_ROOT || path === ADMIN_ROOT + "/" || path.startsWith(ADMIN_ROOT + "/")) {
       if (method === "POST") {
+        const reqOrigin = request.headers && typeof request.headers.get === "function" ? request.headers.get("Origin") : null;
+        const reqReferer = request.headers && typeof request.headers.get === "function" ? request.headers.get("Referer") : null;
+        let sourceOrigin = reqOrigin || null;
+        if (!sourceOrigin && reqReferer) {
+          try { sourceOrigin = new URL(reqReferer).origin; } catch {}
+        }
+        if (sourceOrigin && sourceOrigin !== url.origin) {
+          return new Response("Origem não autorizada", {
+            status: 403,
+            headers: secured({ "Content-Type": "text/plain; charset=utf-8" }),
+          });
+        }
         if (path === ADMIN_ROOT + "/login") return adminLoginAction(request);
         if (path === ADMIN_ROOT + "/logout") return adminLogoutAction();
         if (path === ADMIN_ROOT + "/senha") return adminChangePasswordAction(request);
@@ -1597,7 +2206,7 @@ async function handleRoute(request, env, ctx, url, path, origin, method) {
       }
       // O painel nunca deve ser indexado: além do <meta robots> nas páginas,
       // marca X-Robots-Tag em qualquer resposta do /admin.
-      const res = await adminDashboard(request, url);
+      const res = await adminDashboard(request, url, env);
       const headers = new Headers(res.headers);
       headers.set("X-Robots-Tag", "noindex, nofollow");
       return new Response(res.body, {
@@ -1649,21 +2258,22 @@ Sitemap: ${origin}/sitemap.xml
     }
 
     // Páginas institucionais
-    if (path === "/sobre" || path === "/sobre/") return sobrePage(origin);
-    if (path === "/privacidade" || path === "/privacidade/") return privacidadePage(origin);
+    if (path === "/sobre" || path === "/sobre/") return sobrePage(origin, env);
+    if (path === "/privacidade" || path === "/privacidade/") return privacidadePage(origin, env);
+    if (path === "/transparencia" || path === "/transparencia/") return transparenciaPage(origin, env);
 
     // llms.txt — índice simples para agentes/crawlers (Lighthouse "agentic browsing")
     if (path === "/llms.txt") {
       let links = "- [Início](" + origin + "/)";
       try {
-        const posts = await fetchPosts(30);
+        const posts = await fetchPosts(30, 0, { compact: "true" });
         for (const p of posts) {
           links += `\n- [${p.title}](${origin}/post/${p.slug}/)`;
         }
       } catch (e) {
         // lista parcial se API indisponível
       }
-      const body = `# Blog Turismo\n\n> ${DEFAULT_DESC}\n\n## Sobre\n\n- [Sobre](${origin}/sobre)\n- [Privacidade](${origin}/privacidade)\n\n## Artigos\n\n${links}\n`;
+      const body = `# Blog Turismo\n\n> ${DEFAULT_DESC}\n\n## Sobre\n\n- [Sobre](${origin}/sobre)\n- [Transparência](${origin}/transparencia)\n- [Privacidade](${origin}/privacidade)\n\n## Artigos\n\n${links}\n`;
       return new Response(body, { headers: secured({ "Content-Type": "text/markdown; charset=utf-8", ...PUB_CACHE }) });
     }
 
@@ -1703,6 +2313,7 @@ Sitemap: ${origin}/sitemap.xml
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>${origin}/</loc>${homeModTag}</url>
   <url><loc>${origin}/sobre</loc></url>
+  <url><loc>${origin}/transparencia</loc></url>
   <url><loc>${origin}/privacidade</loc></url>
 ${paginationLinks}${links}${tagLinks}</urlset>`;
       return new Response(body, { headers: secured({ "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=86400, s-maxage=86400" }) });
@@ -1712,21 +2323,25 @@ ${paginationLinks}${links}${tagLinks}</urlset>`;
     if (path === "/feed.xml" || path === "/rss.xml") {
       let posts = [];
       try {
-        const all = await fetchPosts(50, 0);
+        const all = await fetchPosts(50, 0, { compact: "true" });
         const now = new Date();
-        posts = all.filter(p => p.status === "published" && p.published_at && new Date(p.published_at) <= now).slice(0, 30);
+        posts = all.filter(p => {
+          const pd = parseUtcDate(p.published_at);
+          return p.status === "published" && pd && pd <= now;
+        }).slice(0, 30);
       } catch (e) {
         posts = [];
       }
       const items = posts.map(p => {
         const coverUrl = p.cover_image ? cleanImageUrl(p.cover_image) : "";
         const enclosure = coverUrl ? `\n      <enclosure url="${esc(coverUrl)}" length="0" type="image/jpeg" />` : "";
+        const pd = parseUtcDate(p.published_at);
         return `    <item>
       <title>${esc(p.title)}</title>
       <link>${origin}/post/${esc(p.slug)}/</link>
       <guid isPermaLink="true">${origin}/post/${esc(p.slug)}/</guid>
       <description>${esc(p.summary || p.meta_description || "")}</description>${enclosure}
-      <pubDate>${p.published_at ? new Date(p.published_at).toUTCString() : new Date().toUTCString()}</pubDate>
+      <pubDate>${pd ? pd.toUTCString() : new Date().toUTCString()}</pubDate>
     </item>`;
       }).join("\n");
       const rss = `<?xml version="1.0" encoding="UTF-8"?>
@@ -1743,22 +2358,37 @@ ${items}
       return new Response(rss, { headers: secured({ "Content-Type": "application/xml; charset=utf-8", ...PUB_CACHE }) });
     }
 
+    // Descoberta: busca, categorias, hubs de destino e newsletter (LGPD)
+    if (path === "/buscar" || path === "/buscar/") return searchPage(request, origin, env);
+    if (path === "/categorias" || path === "/categorias/") return categoriesPage(request, origin, "", env);
+    if (path.startsWith("/categoria/")) {
+      const catSlug = decodeURIComponent(path.slice("/categoria/".length).replace(/\/+$/, ""));
+      if (catSlug) return categoriesPage(request, origin, catSlug, env);
+    }
+    if (path.startsWith("/destino/")) {
+      const destSlug = decodeURIComponent(path.slice("/destino/".length).replace(/\/+$/, ""));
+      if (destSlug) return destinationHubPage(request, origin, destSlug, env);
+    }
+    if (path === "/newsletter" && method === "POST") {
+      return newsletterAction(request, origin);
+    }
+
     // Página de tag: /tag/<tag>/
     if (path.startsWith("/tag/")) {
       const tag = decodeURIComponent(path.slice("/tag/".length).replace(/\/+$/, ""));
-      if (tag) return tagPage(request, origin, tag);
+      if (tag) return tagPage(request, origin, tag, env);
     }
 
     // Slug real: /post/<slug>/
     if (path.startsWith("/post/")) {
       const slug = handleSlugUrl(origin, path);
-      if (slug) return postPage(request, origin, slug, env?.TRAVELPAYOUTS_MARKER);
+      if (slug) return postPage(request, origin, slug, env);
     }
 
     // Paginação da home: /page/<n>/
     if (path.startsWith("/page/")) {
       const n = path.match(/^\/page\/(\d+)\/$/) || path.match(/^\/page\/(\d+)$/);
-      if (n) return home(request, origin, parseInt(n[1], 10));
+      if (n) return home(request, origin, parseInt(n[1], 10), env);
       return new Response("Página não encontrada", {
         status: 404,
         headers: secured({ "Content-Type": "text/plain; charset=utf-8" }),
@@ -1767,12 +2397,12 @@ ${items}
 
     // Home (default)
     if (path === "/" || path === "") {
-      return home(request, origin);
+      return home(request, origin, 1, env);
     }
 
     // 404 para rotas inexistentes
-    return new Response(
-      page({
+    return renderHtmlResponse(
+      {
         type: "website",
         title: `Página não encontrada — ${DEFAULT_TITLE}`,
         desc: "A página que você procura não foi encontrada.",
@@ -1792,8 +2422,10 @@ ${items}
   <a class="btn btn-primary" href="/">Voltar para o início</a>
 </div>`,
         robots: "noindex, follow",
-      }),
-      { status: 404, headers: secured({ "Content-Type": "text/html; charset=utf-8" }) }
+      },
+      env,
+      {},
+      404
     );
 }
 
@@ -1804,11 +2436,17 @@ export default {
     const origin = (env && env.CUSTOM_DOMAIN) ? `https://${env.CUSTOM_DOMAIN}` : url.origin;
     const method = (request.method || "GET").toUpperCase();
 
-    // Cache Edge da Cloudflare para rotas públicas GET
-    const CACHE_VERSION = "v6";
+    // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
+    const CACHE_VERSION = "v10";
     const isAdmin = path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + "/");
-    const isCacheable = method === "GET" && !isAdmin && !path.startsWith("/admin");
+    const hasNoCacheParam = url.pathname === "/buscar" || url.searchParams.has("nl");
+    const isCacheable = method === "GET" && !isAdmin && !path.startsWith("/admin") && !hasNoCacheParam;
     const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
+    const kvCache = (isCacheable && env?.BLOG_CACHE && typeof env.BLOG_CACHE.get === "function" && typeof env.BLOG_CACHE.put === "function")
+      ? env.BLOG_CACHE
+      : null;
+    const kvPrimaryKey = `kv:${CACHE_VERSION}:${path}${url.search}`;
+    const kvStaleKey = `kv-stale:${CACHE_VERSION}:${path}${url.search}`;
     let cacheKey = null;
     let fallbackKey = null;
 
@@ -1825,6 +2463,32 @@ export default {
       } catch (_) {}
     }
 
+    if (kvCache) {
+      try {
+        const rawKv = await kvCache.get(kvPrimaryKey);
+        if (rawKv) {
+          const parsedKv = JSON.parse(rawKv);
+          const kvHeaders = new Headers(parsedKv.headers || {});
+          kvHeaders.set("X-Cache", "KV-HIT");
+          return new Response(parsedKv.body || "", { status: 200, headers: kvHeaders });
+        }
+      } catch (_) {}
+    }
+
+    const readKvStale = async () => {
+      if (!kvCache) return null;
+      try {
+        const rawStale = await kvCache.get(kvStaleKey);
+        if (!rawStale) return null;
+        const parsed = JSON.parse(rawStale);
+        const h = new Headers(parsed.headers || {});
+        h.set("X-Cache", "KV-STALE");
+        return new Response(parsed.body || "", { status: 200, headers: h });
+      } catch (_) {
+        return null;
+      }
+    };
+
     let res;
     try {
       res = await handleRoute(request, env, ctx, url, path, origin, method);
@@ -1839,30 +2503,50 @@ export default {
           }
         } catch (_) {}
       }
+      const kvStale = await readKvStale();
+      if (kvStale) return kvStale;
       throw err;
     }
 
-    if (isCacheable && edgeCache && fallbackKey && res && [502, 503, 504].includes(res.status)) {
-      try {
-        const stale = await edgeCache.match(fallbackKey);
-        if (stale) {
-          const staleHeaders = new Headers(stale.headers);
-          staleHeaders.set("X-Cache", "STALE");
-          return new Response(stale.body, { status: 200, headers: staleHeaders });
-        }
-      } catch (_) {}
+    if (isCacheable && res && [502, 503, 504].includes(res.status)) {
+      if (edgeCache && fallbackKey) {
+        try {
+          const stale = await edgeCache.match(fallbackKey);
+          if (stale) {
+            const staleHeaders = new Headers(stale.headers);
+            staleHeaders.set("X-Cache", "STALE");
+            return new Response(stale.body, { status: 200, headers: staleHeaders });
+          }
+        } catch (_) {}
+      }
+      const kvStale = await readKvStale();
+      if (kvStale) return kvStale;
     }
 
-    if (isCacheable && edgeCache && cacheKey && res && res.status === 200) {
-      try {
-        ctx?.waitUntil?.(edgeCache.put(cacheKey, res.clone()));
-        if (fallbackKey) {
-          const snapHeaders = new Headers(res.headers);
-          snapHeaders.set("Cache-Control", "public, max-age=604800, s-maxage=604800");
-          const snapRes = new Response(res.clone().body, { status: 200, headers: snapHeaders });
-          ctx?.waitUntil?.(edgeCache.put(fallbackKey, snapRes));
-        }
-      } catch (_) {}
+    if (isCacheable && res && res.status === 200) {
+      if (edgeCache && cacheKey) {
+        try {
+          ctx?.waitUntil?.(edgeCache.put(cacheKey, res.clone()));
+          if (fallbackKey) {
+            const snapHeaders = new Headers(res.headers);
+            snapHeaders.set("Cache-Control", "public, max-age=604800, s-maxage=604800");
+            const snapRes = new Response(res.clone().body, { status: 200, headers: snapHeaders });
+            ctx?.waitUntil?.(edgeCache.put(fallbackKey, snapRes));
+          }
+        } catch (_) {}
+      }
+      if (kvCache) {
+        try {
+          const cloneTextPromise = res.clone().text().then(async (bodyText) => {
+            const hdrObj = Object.fromEntries(res.headers.entries());
+            const payload = JSON.stringify({ body: bodyText, headers: hdrObj });
+            await kvCache.put(kvPrimaryKey, payload, { expirationTtl: 3600 });
+            await kvCache.put(kvStaleKey, payload, { expirationTtl: 604800 });
+          });
+          if (ctx?.waitUntil) ctx.waitUntil(cloneTextPromise);
+          else await cloneTextPromise;
+        } catch (_) {}
+      }
     }
     return res;
   },

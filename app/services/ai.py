@@ -133,6 +133,55 @@ Sim, o Pix e cartões são amplamente aceitos no comércio, mas levar uma quanti
     return "\n\n".join(pieces).strip()
 
 
+REFLEXION_SETTING_KEY = "ai_reflexion_rules"
+
+
+def is_fallback_content(content: str) -> bool:
+    """Detecta se o artigo contém texto genérico de fallback que exige regeneração."""
+    text = (content or "").strip()
+    return len(text) < 300 or "Texto gerado automaticamente" in text
+
+
+def get_reflexion_rules(db: Any) -> list[str]:
+    """Lê aprendizados curtos acumulados de revisões anteriores no AppSetting."""
+    from app import models
+
+    if db is None:
+        return []
+    row = db.get(models.AppSetting, REFLEXION_SETTING_KEY)
+    if not row or not row.value:
+        return []
+    try:
+        parsed = json.loads(row.value)
+        return [str(x).strip() for x in parsed if str(x).strip()][:5] if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        return []
+
+
+def record_reflexion_feedback(db: Any, issues: list[str]) -> list[str]:
+    """Salva até 5 regras curtas no AppSetting para evitar falhas repetidas na próxima geração."""
+    from app import models
+
+    if db is None or not issues:
+        return get_reflexion_rules(db)
+    existing = get_reflexion_rules(db)
+    seen = {x.lower() for x in existing}
+    for item in issues:
+        clean = str(item or "").strip()[:140]
+        if clean and clean.lower() not in seen:
+            existing.append(clean)
+            seen.add(clean.lower())
+    capped = existing[-5:]
+    payload = json.dumps(capped, ensure_ascii=False)
+    row = db.get(models.AppSetting, REFLEXION_SETTING_KEY)
+    if row:
+        row.value = payload
+    else:
+        db.add(models.AppSetting(key=REFLEXION_SETTING_KEY, value=payload))
+    db.commit()
+    return capped
+
+
 def _clean_kit(raw: Any) -> list[dict[str, str]]:
     """Mantém até 3 itens de kit com name/query válidos (never quebra o post)."""
     if not isinstance(raw, list):
@@ -156,19 +205,33 @@ class AIService:
         self.client = OpenAI(
             api_key=self.settings.ai_api_key or "sk-nokey",
             base_url=(self.settings.ai_base_url or "https://api.openai.com/v1"),
-            timeout=40,
+            timeout=35,
         )
+        self.secondary_client: OpenAI | None = None
+        if getattr(self.settings, "ai_secondary_api_key", "") and getattr(self.settings, "ai_secondary_base_url", ""):
+            self.secondary_client = OpenAI(
+                api_key=self.settings.ai_secondary_api_key,
+                base_url=self.settings.ai_secondary_base_url,
+                timeout=35,
+            )
         self.fallback_client: OpenAI | None = None
         if self.settings.ai_fallback_api_key and self.settings.ai_fallback_base_url:
             self.fallback_client = OpenAI(
                 api_key=self.settings.ai_fallback_api_key,
                 base_url=self.settings.ai_fallback_base_url,
-                timeout=40,
+                timeout=35,
             )
 
     @property
     def available(self) -> bool:
         return bool(self.settings.ai_api_key and self.settings.ai_model)
+
+    @property
+    def secondary_available(self) -> bool:
+        return bool(
+            getattr(self, "secondary_client", None)
+            and getattr(self.settings, "ai_secondary_model", "")
+        )
 
     @property
     def fallback_available(self) -> bool:
@@ -177,8 +240,29 @@ class AIService:
             and self.settings.ai_fallback_model
         )
 
-    def _model(self) -> str:
-        return self.settings.ai_model or "gpt-4o-mini"
+    def _extra_clients(self) -> list[tuple[str, OpenAI, str]]:
+        """Provedores gratuitos adicionais fail-open (GitHub Models e Cloudflare Workers AI)."""
+        extras: list[tuple[str, OpenAI, str]] = []
+        gh_tok = str(getattr(self.settings, "github_models_token", "") or "").strip()
+        if gh_tok:
+            extras.append((
+                "github_models",
+                OpenAI(api_key=gh_tok, base_url="https://models.inference.ai.azure.com", timeout=35),
+                str(getattr(self.settings, "github_models_model", "") or "gpt-4o-mini"),
+            ))
+        cf_acc = str(getattr(self.settings, "cf_ai_account_id", "") or "").strip()
+        cf_tok = str(getattr(self.settings, "cf_ai_api_token", "") or "").strip()
+        if cf_acc and cf_tok:
+            extras.append((
+                "cloudflare_ai",
+                OpenAI(
+                    api_key=cf_tok,
+                    base_url=f"https://api.cloudflare.com/client/v4/accounts/{cf_acc}/ai/v1",
+                    timeout=35,
+                ),
+                str(getattr(self.settings, "cf_ai_model", "") or "@cf/meta/llama-3.1-8b-instruct"),
+            ))
+        return extras
 
     def _system_prompt(self, language: str) -> str:
         return f"""
@@ -186,9 +270,11 @@ Você é um redator e viajante experiente de um blog de turismo brasileiro de al
 Sua voz: um viajante curioso, prático e honesto que conversa com um amigo — nada de folheto turístico, catálogo frio ou tom corporativo.
 
 Como escrever com autoridade e humanidade (E-E-A-T do Google):
+- Estilo editorial (80% ASD-STE100): escreva frases curtas, voz ativa, termos consistentes e zero clichê.
 - Use primeira pessoa com moderação ("na minha visita", "o que mais me surpreendeu"), com opinião honesta (diga o que realmente vale o preço e o que pode pular).
 - Parágrafos de 2 a 4 frases, com ritmo variado e começos diversos (nunca comece todo parágrafo com o nome do destino).
-- Detalhes sensoriais e práticos: varie o ritmo das frases (burstiness: mescle frases curtas e diretas com explicações ricas), cite exatamente 1 prato ou doce típico autêntico da região, e aponte com franqueza 1 "furada clássica que você deve evitar" (armadilha para turistas).
+- Detalhes sensoriais e práticos: cite 1 prato típico regional e aponte 1 armadilha para turistas que vale evitar.
+- NÃO invente hotéis, restaurantes, avaliações, descontos, dados históricos ou preços sem data. Quando um dado estruturado não estiver confirmado, deixe o campo vazio `""` ou `[]`.
 - Cenários práticos essenciais: inclua 2 opções de passeios cobertos/culturais para dias de chuva ("Plano B para chuva"), informe a voltagem local predominante (110V ou 220V) e padrão de tomadas, oriente sobre formas de pagamento (Pix é amplamente aceito ou há necessidade de dinheiro em espécie?) e alerte sobre conectividade e sinal de celular (especialmente em trilhas, parques e praias remotas, avisando se operadoras pegam bem ou se é preciso baixar mapas offline).
 - Logística de viagem obrigatória: informe o aeroporto de acesso mais próximo e melhor modalidade de transfer/estrada, o tempo mínimo de permanência ideal para aproveitar o destino sem correria e orientações de câmbio/moeda caso seja destino internacional.
 - Sustentabilidade e inclusão: informe se há taxa de preservação ambiental/sustentabilidade exigida pelo município/parque, e sugira alternativas para famílias com crianças pequenas e dicas de acessibilidade para idosos ou pessoas com mobilidade reduzida.
@@ -240,6 +326,14 @@ Retorne SOMENTE JSON válido, sem texto antes ou depois:
     "como_chegar": "ex.: 'voo até aeroporto X + 2h de transfer'",
     "destaques": "3 destaques separados por vírgula",
     "dicas": "3 dicas práticas separadas por vírgula"
+  }},
+  "structured_meta": {{
+    "destination": "cidade ou destino principal (vazio se incerto)",
+    "state": "estado ou país",
+    "best_season": "melhor época resumida",
+    "duration": "duração sugerida (ex.: '3 dias / 2 noites')",
+    "needs_car": false,
+    "bases": ["bairro ou base sugerida"]
   }},
   "kit_recommendations": [
     {{
@@ -375,7 +469,7 @@ Estrutura obrigatória do artigo:
         return self._parse_string_list(raw)
 
     def _create(self, user_prompt: str, system_prompt: str, provider: str = "auto") -> Any:
-        """Provedor principal (default), reserva forçada ou fallback automático."""
+        """Provedor principal (default), reserva forçada ou cascata Multi-IA fail-open."""
         if provider == "fallback":
             if not self.fallback_available:
                 raise ValueError("Provedor reserva (fallback) não configurado")
@@ -386,14 +480,78 @@ Estrutura obrigatória do artigo:
         try:
             return self._try_chat(self.client, self.settings.ai_model, user_prompt, system_prompt)
         except Exception as first:
-            if not self.fallback_available or provider == "primary":
+            if provider == "primary":
                 raise first
-            try:
-                return self._try_chat(
-                    self.fallback_client, self.settings.ai_fallback_model, user_prompt, system_prompt
-                )
-            except Exception:
-                raise first
+            if self.secondary_available:
+                try:
+                    return self._try_chat(
+                        self.secondary_client, self.settings.ai_secondary_model, user_prompt, system_prompt
+                    )
+                except Exception as sec_err:
+                    logger.warning("Provedor secundário indisponível: %s", sec_err)
+            if self.fallback_available:
+                try:
+                    return self._try_chat(
+                        self.fallback_client, self.settings.ai_fallback_model, user_prompt, system_prompt
+                    )
+                except Exception as fb_err:
+                    logger.warning("Provedor fallback indisponível: %s", fb_err)
+            for name, ext_client, ext_model in self._extra_clients():
+                try:
+                    return self._try_chat(ext_client, ext_model, user_prompt, system_prompt)
+                except Exception as ext_err:
+                    logger.warning("Provedor extra %s ignorado (fail-open): %s", name, ext_err)
+            raise first
+
+    def review_post_quality(self, title: str, content: str) -> dict[str, Any]:
+        """Revisor Cross-Model (LLM-as-a-Judge) com fallback determinístico e prompt <= 6000 chars."""
+        gate = check_quality_gate(content or "")
+        det_score = 40
+        if len((content or "").split()) >= 500:
+            det_score += 20
+        if gate["has_itinerary"]:
+            det_score += 15
+        if gate["has_budget"]:
+            det_score += 15
+        if gate["has_faq"]:
+            det_score += 10
+        if is_fallback_content(content):
+            det_score = min(det_score, 30)
+
+        judge_client: OpenAI | None = None
+        judge_model = ""
+        if self.fallback_available:
+            judge_client, judge_model = self.fallback_client, self.settings.ai_fallback_model
+        elif self.secondary_available:
+            judge_client, judge_model = self.secondary_client, self.settings.ai_secondary_model
+        else:
+            extras = self._extra_clients()
+            if extras:
+                _, judge_client, judge_model = extras[0]
+
+        if not judge_client or not judge_model:
+            return {"score": det_score, "approved": det_score >= 80, "issues": []}
+
+        excerpt = (content or "")[:4800]
+        prompt = (
+            f"Avalie este artigo de viagem ('{title[:120]}') quanto a clareza, ausência de clichês e utilidade prática.\n"
+            f"Responda apenas JSON: {{\"score\": 0-100, \"issues\": [\"...\"]}}.\n\n{excerpt}"
+        )[:6000]
+        try:
+            resp = self._try_chat(
+                judge_client,
+                judge_model,
+                prompt,
+                "Você é um editor sênior rigoroso. Responda apenas JSON válido.",
+            )
+            parsed = json.loads(resp.choices[0].message.content or "{}")
+            score = int(parsed.get("score", det_score))
+            score = max(0, min(100, score))
+            issues = [str(x).strip() for x in (parsed.get("issues") or []) if str(x).strip()][:5]
+            return {"score": score, "approved": score >= 80 and gate["valid"], "issues": issues}
+        except Exception as exc:
+            logger.debug("Revisor Cross-Model ignorado (fail-open): %s", exc)
+            return {"score": det_score, "approved": det_score >= 80, "issues": []}
 
     def _try_chat(
         self, client: OpenAI, model: str, user_prompt: str, system_prompt: str
@@ -471,10 +629,13 @@ Estrutura obrigatória do artigo:
             "tags": [],
             "image_prompt": "",
             "facts": {},
+            "structured_meta": {},
             "kit_recommendations": [],
         }
         defaults.update(data)
         data = defaults
+        if not isinstance(data.get("structured_meta"), dict):
+            data["structured_meta"] = {}
         if data.get("title"):
             data["title"] = re.sub(r"\.\s*$", "", data["title"]).strip()
 

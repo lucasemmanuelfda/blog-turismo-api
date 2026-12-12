@@ -1,8 +1,4 @@
-"""Pesquisa leve na internet (NewsAPI e PubMed E-utilities) antes da geração de conteúdo.
-
-Devolve trechos recentes sobre o tema e diretrizes biomédicas de saúde/viagem,
-ou "" se não configurado/falhar — a geração nunca depende desta etapa.
-"""
+"""Pesquisa gratuita na internet (Wikipedia PT, PubMed restrito a natureza e NewsAPI)."""
 import logging
 import re
 import urllib.parse
@@ -14,23 +10,75 @@ logger = logging.getLogger(__name__)
 
 MAX_QUERY_LEN = 120
 
+NATURE_KEYWORDS = {
+    "trilha", "trilhas", "serra", "montanha", "altitude", "trekking", "escalada",
+    "chapada", "ecoturismo", "floresta", "amazonia", "amazônia", "pantanal", "selva",
+    "mergulho", "litoral", "ilha", "costa", "cachoeira", "gruta", "parque", "cerrado",
+    "machu", "picchu", "andes", "patagonia", "patagônia", "canyon", "cânion", "jalapao",
+    "jalapão", "bonito", "noronha", "maranhenses",
+}
 
-def research_pubmed(topic: str, tags: list[str] | None = None, limit: int = 2, timeout: float = 4.0) -> list[str]:
-    """Busca rápida no PubMed por orientações de medicina de viagem relevantes ao destino."""
+
+def is_ecotourism_topic(topic: str, tags: list[str] | None = None) -> bool:
+    """Retorna True apenas quando o tema envolve ecoturismo, trilha, altitude, mergulho ou floresta."""
+    text = f"{topic or ''} {' '.join(tags or [])}".lower()
+    words = set(re.findall(r"\b[a-zà-ÿ0-9]+\b", text))
+    return bool(words & NATURE_KEYWORDS)
+
+
+def research_wikipedia_pt(topic: str, timeout: float = 4.0) -> list[str]:
+    """Busca resumo factual gratuito na Wikipedia em português (fail-open)."""
     clean_topic = (topic or "").strip()
     if not clean_topic:
+        return []
+    safe_q = urllib.parse.quote(clean_topic[:MAX_QUERY_LEN])
+    search_url = (
+        f"https://pt.wikipedia.org/w/api.php?action=opensearch&search={safe_q}"
+        "&limit=2&namespace=0&format=json"
+    )
+    try:
+        data = http_get_json(search_url, timeout=timeout)
+        if not isinstance(data, list) or len(data) < 2 or not data[1]:
+            return []
+        title = str(data[1][0] or "").strip()
+        if not title:
+            return []
+        summary_url = (
+            "https://pt.wikipedia.org/api/rest_v1/page/summary/"
+            f"{urllib.parse.quote(title.replace(' ', '_'))}"
+        )
+        summary = http_get_json(summary_url, timeout=timeout)
+        extract = str(summary.get("extract") or "").strip()
+        page_url = str(
+            summary.get("content_urls", {}).get("desktop", {}).get("page") or ""
+        ).strip()
+        if not extract:
+            return []
+        snippet = extract[:280].rstrip()
+        if page_url:
+            return [f"- [Wikipedia PT] {title}: {snippet} (Fonte: {page_url})"]
+        return [f"- [Wikipedia PT] {title}: {snippet}"]
+    except Exception as exc:
+        logger.debug("Pesquisa Wikipedia PT ignorada (%s): %s", topic, exc)
+        return []
+
+
+def research_pubmed(topic: str, tags: list[str] | None = None, limit: int = 2, timeout: float = 4.0) -> list[str]:
+    """Busca orientações médicas no PubMed apenas para ecoturismo, trilha, altitude, mergulho ou floresta."""
+    clean_topic = (topic or "").strip()
+    if not clean_topic or not is_ecotourism_topic(clean_topic, tags):
         return []
 
     text = f"{clean_topic} {' '.join(tags or [])}".lower()
     words = set(re.findall(r"\b[a-zà-ÿ0-9]+\b", text))
-    if any(w in words for w in ("trilha", "serra", "montanha", "altitude", "trekking", "escalada", "chapada")):
+    if any(w in words for w in ("trilha", "serra", "montanha", "altitude", "trekking", "escalada", "chapada", "machu", "picchu", "andes")):
         context_terms = "altitude sickness OR hypothermia OR prevention"
-    elif any(w in words for w in ("praia", "litoral", "mar", "mergulho", "ilha", "costa")):
+    elif any(w in words for w in ("praia", "litoral", "mar", "mergulho", "ilha", "costa", "noronha")):
         context_terms = "marine stings OR sun protection OR decompression sickness"
-    elif any(w in words for w in ("floresta", "amazonia", "pantanal", "ecoturismo", "selva", "rio")):
+    elif any(w in words for w in ("floresta", "amazonia", "amazônia", "pantanal", "ecoturismo", "selva", "rio")):
         context_terms = "malaria prevention OR yellow fever OR insect repellent"
     else:
-        context_terms = "prevention OR health risks"
+        context_terms = "wilderness travel health OR prevention"
 
     query = f"{clean_topic} (travel medicine OR {context_terms})"
     safe_q = urllib.parse.quote(query[:MAX_QUERY_LEN])
@@ -66,15 +114,20 @@ def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout:
     snippets: list[str] = []
     seen: set[str] = set()
 
-    # 1. PubMed (E-utilities) para diretrizes de saúde/segurança em viagens (máximo 4s para não travar a geração)
-    pubmed_snippets = research_pubmed(topic, tags=tags, limit=2, timeout=min(timeout, 4.0))
-    for text in pubmed_snippets:
-        dedupe_key = text.lower()[:80]
-        if dedupe_key not in seen:
-            seen.add(dedupe_key)
-            snippets.append(text)
+    def _add(lines: list[str]) -> None:
+        for text in lines:
+            dedupe_key = text.lower()[:80]
+            if text and dedupe_key not in seen:
+                seen.add(dedupe_key)
+                snippets.append(text)
 
-    # 2. NewsAPI (opcional, se chave configurada)
+    # 1. Wikipedia PT (RAG gratuito para dados geográficos e culturais)
+    _add(research_wikipedia_pt(topic, timeout=min(timeout, 4.0)))
+
+    # 2. PubMed (somente destinos de natureza/ecoturismo/altitude/mergulho)
+    _add(research_pubmed(topic, tags=tags, limit=2, timeout=min(timeout, 4.0)))
+
+    # 3. NewsAPI (opcional, se chave configurada)
     key = get_settings().news_api_key
     if key:
         safe = topic.replace('"', "").strip()[:MAX_QUERY_LEN]
@@ -87,14 +140,14 @@ def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout:
             )
             try:
                 payload = http_get_json(url, timeout=timeout)
+                news_lines = []
                 for article in payload.get("articles", []):
                     title = str(article.get("title") or "").strip()
                     desc = str(article.get("description") or "").strip()
                     text = f"{title}. {desc}".strip() if desc else title
-                    dedupe_key = text.lower()[:80]
-                    if text and dedupe_key not in seen:
-                        seen.add(dedupe_key)
-                        snippets.append(f"- {text}")
+                    if text:
+                        news_lines.append(f"- {text}")
+                _add(news_lines)
             except Exception as exc:
                 logger.warning("Pesquisa via NewsAPI indisponível (%s): %s", safe, exc)
 

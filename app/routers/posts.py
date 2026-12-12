@@ -12,6 +12,7 @@ from app.routers.deps import require_admin
 from app.services.ai import ai_service
 from app.services.images import add_attribution, image_urls, insert_images
 from app.services.instagram import generate_ig_caption, publish_to_instagram
+from app.services.validator import run_self_audit
 from app.timeutil import utcnow
 
 import httpx
@@ -31,11 +32,16 @@ def _image_keyword(post: models.Post) -> str:
 def list_posts(
     status_f: str | None = Query(default=None, alias="status", pattern="^(draft|scheduled|published)$"),
     category: str | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    compact: bool = False,
     limit: int = Query(default=20, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ):
-    return crud.list_posts(db, status=status_f, category=category, limit=limit, offset=offset)
+    return crud.list_posts(
+        db, status=status_f, category=category, tag=tag, q=q, compact=compact, limit=limit, offset=offset
+    )
 
 
 @router.post("/publish-due", response_model=dict)
@@ -128,6 +134,21 @@ def cleanup_posts(
     stale_drafts = crud.cleanup_stale_drafts(db, older_than_days=days)
     orphaned_redirects = crud.cleanup_orphaned_redirects(db)
     return {"stale_drafts": stale_drafts, "orphaned_redirects": orphaned_redirects}
+
+
+@router.post("/self-audit", response_model=dict)
+def self_audit_posts(
+    fix: bool = False,
+    check_media: bool = False,
+    limit: int = Query(default=200, ge=1, le=500),
+    max_fixes: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin),
+):
+    """Audita posts publicados/agendados e aplica autocorreções seguras quando fix=true."""
+    return run_self_audit(
+        db, fix=fix, check_media=check_media, limit=limit, max_fixes=max_fixes
+    )
 
 
 @router.get("/{slug_or_id}", response_model=schemas.PostRead)

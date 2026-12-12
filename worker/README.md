@@ -30,9 +30,10 @@ tema escuro e suporte a `prefers-reduced-motion`.
 
 ### CI (automático, recomendado)
 
-O workflow `.github/workflows/deploy-worker.yml` roda em todo push que altere
-`worker/**` ou `wrangler.toml` (e pode ser disparado manualmente em **Actions**).
+O workflow `.github/workflows/atualizar-blog.yml` roda nos agendamentos diários (e pode ser disparado manualmente em **Actions**).
 Ele roda `node worker/test-worker.mjs` e publica com o Wrangler.
+
+> **Cache opcional (`BLOG_CACHE`):** em `*.workers.dev`, `caches.default` não armazena respostas. Caso vincule um namespace KV com o nome `BLOG_CACHE` no Cloudflare Worker, o cache primário (1h) e fallback stale (7 dias) passam a operar automaticamente sem alterar código.
 
 Para ativar, crie 2 secrets em
 **GitHub → Settings → Secrets and variables → Actions**:
@@ -80,9 +81,8 @@ Use **URL prefix** (tipo "Domain" não funciona em `*.workers.dev`). Faça a ver
 pelo método **HTML tag**: o GSC exibe `<meta name="google-site-verification"
 content="SEU_TOKEN"/>`; então:
 
-1. Abra `worker/worker.js` e preencha a constante
-   `GOOGLE_SITE_VERIFICATION = "SEU_TOKEN";` (no alto do arquivo).
-2. Deploy (CI ou Wrangler) — a meta é emitida no `<head>` de todas as páginas.
+1. Configure o secret/variável `GOOGLE_SITE_VERIFICATION` no ambiente do Worker (ou ajuste a constante de fallback `GOOGLE_SITE_VERIFICATION` em `worker/worker.js`).
+2. Deploy (CI ou Wrangler) — a meta é emitida no `<head>` de todas as páginas quando definida.
 3. Clique em **Verify** no GSC.
 
 Cada `/google<hex>.html` também é servido automaticamente (método "arquivo HTML"),

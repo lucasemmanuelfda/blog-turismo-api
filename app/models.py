@@ -47,6 +47,8 @@ class Post(Base):
     keywords: Mapped[str] = mapped_column(Text, default="")  # JSON list
     tags: Mapped[str] = mapped_column(Text, default="")  # JSON list
     kit_recommendations: Mapped[str] = mapped_column(Text, default="[]")  # JSON list de {name, note, query}
+    travel_meta: Mapped[str] = mapped_column(Text, default="{}")  # JSON TravelMeta (cobertura/IATA/afiliados)
+    structured_meta: Mapped[str] = mapped_column(Text, default="{}")  # JSON StructuredMeta (destino/estado/roteiro)
 
     meta_title: Mapped[str] = mapped_column(String(200), default="")
     meta_description: Mapped[str] = mapped_column(Text, default="")
@@ -81,3 +83,13 @@ class PostRedirect(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
     post: Mapped["Post"] = relationship("Post", backref="redirects", passive_deletes=True)
+
+
+class NewsletterSubscriber(Base):
+    __tablename__ = "newsletter_subscribers"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    consent_lgpd: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    source_slug: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

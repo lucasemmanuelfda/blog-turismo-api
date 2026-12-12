@@ -35,6 +35,10 @@ def migrate():
     with engine.begin() as conn:
         if "kit_recommendations" not in columns:
             conn.execute(text("ALTER TABLE posts ADD COLUMN kit_recommendations TEXT NOT NULL DEFAULT '[]'"))
+        if "travel_meta" not in columns:
+            conn.execute(text("ALTER TABLE posts ADD COLUMN travel_meta TEXT NOT NULL DEFAULT '{}'"))
+        if "structured_meta" not in columns:
+            conn.execute(text("ALTER TABLE posts ADD COLUMN structured_meta TEXT NOT NULL DEFAULT '{}'"))
         if "related_post_id" not in columns:
             conn.execute(text("ALTER TABLE posts ADD COLUMN related_post_id INTEGER REFERENCES posts(id)"))
         if "ig_post_id" not in columns:

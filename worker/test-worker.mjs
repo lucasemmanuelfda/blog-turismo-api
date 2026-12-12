@@ -1,6 +1,7 @@
 // Harness de teste local do Worker (Node >= 24). Sem dependências.
 // Roda com: node worker/test-worker.mjs  (na raiz do repo)
-import worker, { ADMIN_ROOT, TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, WIDGET_INLINE, WIDGET_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
+import worker, { ADMIN_ROOT, TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
+import { AFFILIATE_PROGRAMS, HOTEL_BOOKING_ENABLED, VALID_IATA_CODES, buildAffiliateUrl } from "./affiliates.js";
 
 const SITE = "https://exemplo.workers.dev";
 
@@ -11,7 +12,7 @@ function fakePost(now = new Date().toISOString()) {
     slug: "roteiro-de-3-dias-em-gramado",
     summary: "O que fazer e onde comer em Gramado.",
     content:
-      "## Por que visitar\n\n**Gramado** é linda.\n\n- Ver o Natal Luz\n- Provar fondue\n\n![Natal Luz](https://thumb.wikimedia.org/t1.jpg?utm_source=commons.wikimedia.org)\n\n### Dicas\n\nVeja [mais](https://exemplo.com/outro).\n\n1. Primeiro\n2. Segundo\n\n## Quando ir\n\nA melhor época é no inverno.\n\n| Dia | Atração |\n| :--- | :--- |\n| Dia 1 | Lago Negro |\n\n## Perguntas Frequentes (FAQ)\n\n### Qual a melhor época para ir?\nA melhor época para visitar Gramado é no inverno entre maio e agosto.\n\n### Quantos dias ficar?\nRecomendamos pelo menos três dias completos para aproveitar o roteiro.\n",
+      "# Roteiro de 3 Dias em Gramado\n\n## Por que visitar\n\n---\n\n**Gramado** é linda.\n\n- Ver o Natal Luz\n- Provar fondue\n\n![1280px-gramado.jpg](https://thumb.wikimedia.org/wikipedia/commons/thumb/1/1a/Gramado.jpg/1280px-Gramado.jpg?utm_source=commons.wikimedia.org)\n\n### Dicas\n\nVeja [mais](https://exemplo.com/outro).\n\n1. Primeiro\n2. Segundo\n\n## Quando ir\n\nA melhor época é no inverno.\n\n| Dia | Atração |\n| :--- | :--- |\n| Dia 1 | Lago Negro |\n![Foto do Lago Negro](https://thumb.wikimedia.org/t1.jpg)\n| Dia 2 | Rua Coberta |\n\n## Perguntas Frequentes (FAQ)\n\n### Qual a melhor época para ir?\nA melhor época para visitar Gramado é no inverno entre maio e agosto.\n\n### Quantos dias ficar?\nRecomendamos pelo menos três dias completos para aproveitar o roteiro.\n",
     cover_image: "https://thumb.wikimedia.org/t2.jpg?utm_source=x",
     status: "published",
     published_at: now,
@@ -19,7 +20,8 @@ function fakePost(now = new Date().toISOString()) {
     meta_title: "Roteiro 3 Dias Gramado SEO",
     meta_description: "Descrição SEO do roteiro.",
     tags: ["Gramado", "Serra Gaúcha"],
-    category_id: null,
+    category_id: 1,
+    category: { id: 1, name: "Roteiros", slug: "roteiros" },
     keywords: ["gramado"],
     related_post: {
       id: 2,
@@ -71,8 +73,10 @@ const posts = [fakePost(), {
 
 let lastAdminAuth = null;
 let lastLoginBody = null;
+const fetchedApiUrls = [];
 globalThis.fetch = async (input, init) => {
   const url = String(input);
+  fetchedApiUrls.push(url);
   const opts = init || {};
   if (url.endsWith("/auth/login")) {
     lastAdminAuth = opts?.headers?.Authorization || null;
@@ -91,11 +95,82 @@ globalThis.fetch = async (input, init) => {
   if (url.includes("/posts/roteiro-de-3-dias-em-gramado")) {
     return jsonResponse(posts[0]);
   }
+  if (url.includes("/posts/maceio-nacional")) {
+    return jsonResponse({
+      ...fakePost(),
+      id: 101,
+      slug: "maceio-nacional",
+      title: "Roteiro em Maceió",
+      content:
+        "Introdução prática.\n\n## Como chegar em Maceió\n\nChegue pelo aeroporto Zumbi dos Palmares.\n\n## Transporte na cidade\n\nUse transfer ou carro.\n\n## Roteiro de passeios\n\nVisite Pajuçara e Maragogi.\n",
+      travel_meta: {
+        is_international: false,
+        iata_code: "MCZ",
+        verified_programs: ["aviasales", "klook", "gettransfer", "airalo", "compensair", "booking", "trip_com", "musement", "ekta"],
+        verified_at: "2026-12-12",
+        offer_links: {},
+      },
+    });
+  }
+  if (url.includes("/posts/lisboa-internacional")) {
+    return jsonResponse({
+      ...fakePost(),
+      id: 102,
+      slug: "lisboa-internacional",
+      title: "Guia de Lisboa",
+      content:
+        "Introdução sobre Lisboa.\n\n## Dicas de internet e documentos\n\nPlaneje chip e documentos antes do embarque.\n",
+      travel_meta: {
+        is_international: true,
+        iata_code: "LIS",
+        verified_programs: ["airalo", "compensair"],
+        verified_at: "2026-12-12",
+        offer_links: {},
+      },
+    });
+  }
+  if (url.includes("/posts/trilha-chapada")) {
+    return jsonResponse({
+      ...fakePost(),
+      id: 103,
+      slug: "trilha-chapada",
+      title: "Trilha na Chapada dos Veadeiros",
+      tags: ["Chapada", "Trilha", "Ecoturismo"],
+      structured_meta: {
+        destination: "Alto Paraíso de Goiás",
+        state: "GO",
+        best_season: "Maio a setembro",
+        duration: "4 dias / 3 noites",
+        budget_estimate: "R$ 300/dia",
+        budget_collected_at: "2026-12-12",
+        bases: ["Alto Paraíso", "São Jorge"],
+        needs_car: true,
+        official_sources: ["https://www.gov.br/icmbio/"],
+      },
+      content: "## Roteiro\n\nCaminhada em trilhas de cerrado.",
+    });
+  }
+  if (url.endsWith("/categories")) {
+    return jsonResponse([{ id: 1, name: "Roteiros", slug: "roteiros" }, { id: 2, name: "Ecoturismo", slug: "ecoturismo" }]);
+  }
+  if (url.endsWith("/newsletter/subscribe")) {
+    const body = JSON.parse(opts.body || "{}");
+    return body.consent_lgpd ? jsonResponse({ status: "subscribed", email: body.email }, 201) : jsonResponse({ detail: "consent required" }, 400);
+  }
   if (url.includes("/posts?status=published")) {
     const q = new URL(url);
     const limit = +(q.searchParams.get("limit") || 20);
     const offset = +(q.searchParams.get("offset") || 0);
-    return jsonResponse(posts.slice(offset, offset + limit));
+    const search = (q.searchParams.get("q") || "").toLowerCase();
+    const cat = (q.searchParams.get("category") || "").toLowerCase();
+    let filtered = posts;
+    if (cat) {
+      filtered = filtered.filter((x) => (x.category?.slug || "").toLowerCase() === cat);
+    }
+    if (search) {
+      filtered = filtered.filter((x) => (x.title + " " + x.summary).toLowerCase().includes(search));
+    }
+    return jsonResponse(filtered.slice(offset, offset + limit));
   }
   return jsonResponse({ error: "not found" }, 404);
 };
@@ -156,11 +231,6 @@ async function run() {
   const dB64 = btoa(String.fromCharCode(...new Uint8Array(dDigest)));
   check("csp drive hash bate com inline", `sha256-${dB64}` === DRIVE_HASH);
 
-  if (WIDGET_INLINE) {
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(WIDGET_INLINE));
-    const b64 = btoa(String.fromCharCode(...new Uint8Array(digest)));
-    check("csp widget hash bate com inline", `sha256-${b64}` === WIDGET_HASH);
-  }
   const tDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(THEME_INLINE));
   const tB64 = btoa(String.fromCharCode(...new Uint8Array(tDigest)));
   check("csp tema hash bate com inline", `sha256-${tB64}` === THEME_HASH);
@@ -169,7 +239,7 @@ async function run() {
   check("home 5 posts (4 cards + hero)", (home.match(/<article class="col-md-6 col-lg-4"/g) || []).length === 4);
   check("home ver mais restantes", home.includes("Ver mais posts (2 restantes)"));
   check("home ver mais link next", home.includes('rel="next"') && home.includes(`${SITE}/page/2/`));
-  check("home badge blog relacionado", home.includes("Leia também: Segunda Rota") && home.includes(`/post/segundo-rota/`));
+  check("home badge categoria destino", home.includes("Gramado · Roteiros") && !home.includes("Leia também: Segunda Rota"));
   check("home sem badge de tag", !home.includes('href="/tag/gramado/'));
 
   // Paginação /page/N/ (renderizada no servidor: crawlável, sem JS)
@@ -208,11 +278,15 @@ async function run() {
   check("post h2", /<h2 id="por-que-visitar">Por que visitar<\/h2>/.test(post));
   check("post strong", /<strong>Gramado<\/strong>/.test(post));
   check("post ul", /<ul><li>Ver o Natal Luz<\/li>/.test(post));
-  check("post figure img", /<figure class="img"><img src="https:\/\/thumb\.wikimedia\.org\/t1\.jpg"/.test(post));
+  check("post figure img", /<figure class="img"><img src="https:\/\/thumb\.wikimedia\.org\/wikipedia\/commons\/thumb\/1\/1a\/Gramado\.jpg\/960px-Gramado\.jpg"/.test(post));
+  check("post img srcset e figcaption", post.includes("480w,") && post.includes("960w,") && post.includes("<figcaption") && post.includes("Wikimedia Commons"));
+  check("post alt descritivo sem nome bruto", !post.includes('alt="1280px-gramado.jpg"') && post.includes('alt="Foto ilustrativa de Roteiro de 3 Dias em Gramado"'));
+  check("post unico h1", (post.match(/<h1[\s>]/g) || []).length === 1);
+  check("post sem separador literal", !post.includes("<p>---</p>"));
   check("post imagem cai query utm", !post.includes("utm_source"));
   check("post JSON-LD BlogPosting", post.includes('"@type":"BlogPosting"'));
   check("post JSON-LD FAQPage", post.includes('"@type":"FAQPage"') && post.includes("Qual a melhor época para ir?"));
-  check("post JSON-LD author Person", post.includes('"@type":"Person"') && post.includes("Lucas Emmanuel"));
+  check("post JSON-LD author Organization", post.includes('"@type":"Organization"') && post.includes('"Blog Turismo"') && !post.includes("Lucas Emmanuel"));
   check("post JSON-LD breadcrumb tag", post.includes('/tag/gramado/'));
   check("post h1", post.includes('<h1 class="h2 mb-4">Roteiro de 3 Dias em Gramado</h1>'));
   check("post volta ao blog", /\<li class="breadcrumb-item"\><a href="\/">Início<\/a>\<\/li\>/.test(post));
@@ -240,19 +314,18 @@ async function run() {
   check("post leia tambem", post.includes('aria-label="Leia também"') && post.includes("Segunda Rota") && post.includes("/post/segundo-rota/"));
   check("post sem badge de tag", !post.includes('href="/tag/gramado/'));
 
-  // bloco de afiliados: booking pode ser exibido se configurado, mas aviasales e segurospromo nunca
+  // bloco de afiliados: programas bloqueados nunca aparecem mesmo se TRAVEL_AFFILIATES.booking estiver preenchido
   TRAVEL_AFFILIATES.booking = "7890";
   const postAff = await (await worker.fetch({ url: SITE + "/post/roteiro-de-3-dias-em-gramado/" }, {}, {})).text();
   TRAVEL_AFFILIATES.booking = "";
-  check("viagem booking aid", postAff.includes("booking.com/searchresults.html?aid=7890"));
-  check("viagem sponsored", postAff.includes('rel="sponsored nofollow noopener"'));
-  check("viagem sem aviasales mesmo com booking", !postAff.includes("aviasales.com"));
+  check("viagem booking bloqueado por flag", !postAff.includes("booking.com"));
+  check("viagem sem dominios bloqueados", !/(booking\.com|agoda\.com|expedia\.com|hotellook\.com|hostelworld\.com|tripadvisor\.com|rentalcars\.com|discovercars\.com|vipcars\.com|cars-scanner\.com|ratehawk\.com|wayaway\.io|cheapoair\.com|onetravel\.com|12go\.asia|rome2rio\.com|omio\.com|busbud\.com|goopti\.com|trip\.com|musement\.com|ekta\.io|visitorscoverage\.com|jetpacglobal\.com)/.test(postAff));
 
   // marker de produção vem do env (secret do Cloudflare), mas aviasales e seguro não são injetados
   const postEnv = await (await worker.fetch({ url: SITE + "/post/roteiro-de-3-dias-em-gramado/" }, { TRAVELPAYOUTS_MARKER: "778478" }, {})).text();
   check("viagem env sem aviasales", !postEnv.includes("aviasales.com"));
   check("viagem env sem seguros promo", !postEnv.includes("segurospromo.com.br"));
-  check("post tabela markdown", post.includes('class="table-responsive') && post.includes("<td>Lago Negro</td>"));
+  check("post tabela markdown integra", (post.match(/<table /g) || []).length === 1 && post.includes("<td>Lago Negro</td>") && post.includes("<td>Rua Coberta</td>"));
   check("post whatsapp share", post.includes("Compartilhar no WhatsApp") && post.includes("api.whatsapp.com/send"));
   check("post sem atributo style duplicado", !/style="[^"]*"\s+style="/.test(post));
 
@@ -423,6 +496,17 @@ async function run() {
   const logoutRes = await worker.fetch(new Request(SITE + ADMIN_ROOT + "/logout", { method: "POST" }), {}, {});
   check("admin logout 302", logoutRes.status === 302);
 
+  const csrfRes = await worker.fetch(
+    new Request(SITE + ADMIN_ROOT + "/publish", {
+      method: "POST",
+      headers: { Origin: "https://atacante.example", Cookie: "admin_token=9999999999.abc" },
+      body: "id=1",
+    }),
+    {},
+    {}
+  );
+  check("admin bloqueia cross-origin 403", csrfRes.status === 403);
+
   // Teste de resiliência de borda: Fallback stale-while-revalidate no cold start do Render
   const cacheStore = new Map();
   const mockCache = {
@@ -460,6 +544,195 @@ async function run() {
   // Restaura ambiente
   globalThis.fetch = originalFetch;
   delete globalThis.caches;
+
+  // ===== Fase 2: Monetização, Transparência, CSP dinâmico, Analytics e White Label =====
+  const transRes = await worker.fetch(new Request(SITE + "/transparencia"), {}, {});
+  const transHtml = await transRes.text();
+  check("fase2 transparencia 200", transRes.status === 200);
+  check("fase2 transparencia frase amazon", transHtml.includes("Como associado da Amazon, ganho com compras qualificadas"));
+  check("fase2 transparencia link privacidade", transHtml.includes('href="/privacidade"'));
+  check("fase2 sitemap inclui transparencia", sm.includes("<loc>" + SITE + "/transparencia</loc>"));
+  check("fase2 llms inclui transparencia", llms.includes("/transparencia"));
+  check("fase2 footer inclui transparencia", home.includes('href="/transparencia"'));
+  check("fase2 post frase amazon kit", post.includes("Como associado da Amazon, ganho com compras qualificadas"));
+
+  // Cobertura sem offer links configurados não exibe botões genéricos
+  const nacSemEnv = await (await worker.fetch(new Request(SITE + "/post/maceio-nacional/"), {}, {})).text();
+  check("fase2 sem links nao inventa cta", !nacSemEnv.includes('class="aff-box'));
+
+  // Nacional com env configurado: exibe apenas liberados/cobertos e omite internacionais/bloqueados
+  const affEnv = {
+    TRAVELPAYOUTS_MARKER: "574770",
+    TP_LINK_AVIASALES: "https://www.aviasales.com/search/{IATA}",
+    TP_LINK_KLOOK: "https://www.klook.com/pt-BR/city/test/",
+    TP_LINK_GETTRANSFER: "https://gettransfer.com/pt",
+    TP_LINK_AIRALO: "https://www.airalo.com/pt-br",
+    TP_LINK_COMPENSAIR: "https://www.compensair.com/",
+  };
+  const nacRes = await worker.fetch(new Request(SITE + "/post/maceio-nacional/"), affEnv, {});
+  const nacHtml = await nacRes.text();
+  check("fase2 nacional voos pos como chegar", nacHtml.indexOf("Voos para MCZ") > nacHtml.indexOf("Como chegar em Maceió"));
+  check("fase2 nacional sem cta antes h1", nacHtml.indexOf('<aside class="aff-box') > nacHtml.indexOf("<h1"));
+  check("fase2 nacional sub_id padronizado", nacHtml.includes("sub_id=maceio-nacional_como_chegar_aviasales"));
+  check("fase2 nacional marker preservado", nacHtml.includes("marker=574770"));
+  check("fase2 nacional iata hidratado", nacHtml.includes("/search/MCZ"));
+  check("fase2 nacional rel sponsored", nacHtml.includes('rel="sponsored nofollow noopener"'));
+  check("fase2 nacional data-tp-skip", nacHtml.includes('data-tp-skip="1"'));
+  check("fase2 nacional oculta esim e compensair", !nacHtml.includes("airalo.com") && !nacHtml.includes("compensair.com"));
+  check("fase2 nacional oculta bloqueados", !/(booking\.com|trip\.com|musement\.com|ekta\.io)/.test(nacHtml));
+  check("fase2 nacional divulgacao afiliado", nacHtml.includes("alguns links desta página são de afiliados"));
+  check("fase2 nacional resumo no fim", nacHtml.includes("Resumo de reservas para este roteiro"));
+  check("fase2 drive unico", (nacHtml.match(/emrld\.ltd\/NTc0Nzcw\.js\?t=574770/g) || []).length === 1);
+
+  // Internacional libera Airalo e Compensair com nota obrigatoria
+  const intlRes = await worker.fetch(new Request(SITE + "/post/lisboa-internacional/"), affEnv, {});
+  const intlHtml = await intlRes.text();
+  check("fase2 intl libera airalo", intlHtml.includes("airalo.com") && intlHtml.includes("sub_id=lisboa-internacional_internacional_airalo"));
+  check("fase2 intl libera compensair", intlHtml.includes("compensair.com") && intlHtml.includes("não substituem seguro-saúde"));
+
+  // Não exibe e-mail de contato nem placeholder mesmo com CONTACT_EMAIL no env
+  check("fase2 privacidade sem email nem placeholder", !priv.includes("publicado em breve") && !priv.includes("mailto:") && !priv.includes("@"));
+  const privEmailHtml = await (await worker.fetch(new Request(SITE + "/privacidade"), { CONTACT_EMAIL: "contato@exemplo.com" }, {})).text();
+  check("fase2 privacidade oculta email env", !privEmailHtml.includes("mailto:") && !privEmailHtml.includes("@"));
+
+  // Analytics Plausible + GA4 (LGPD consentimento) + CSP dinâmico
+  const plRes = await worker.fetch(new Request(SITE + "/"), { ANALYTICS_PROVIDER: "plausible", PLAUSIBLE_DOMAIN: "exemplo.workers.dev" }, {});
+  const plHtml = await plRes.text();
+  const plCsp = plRes.headers.get("Content-Security-Policy") || "";
+  check("fase2 plausible script", plHtml.includes("https://plausible.io/js/script.js"));
+  check("fase2 plausible csp", plCsp.includes("https://plausible.io"));
+
+  const gaRes = await worker.fetch(new Request(SITE + "/"), { ANALYTICS_PROVIDER: "ga4", GA4_MEASUREMENT_ID: "G-TEST123" }, {});
+  const gaHtml = await gaRes.text();
+  const gaCsp = gaRes.headers.get("Content-Security-Policy") || "";
+  check("fase2 ga4 banner lgpd", gaHtml.includes('id="lgpd-consent"'));
+  check("fase2 ga4 nao carrega gtag sem aceite", !gaHtml.includes('<script async src="https://www.googletagmanager.com'));
+  check("fase2 ga4 csp", gaCsp.includes("https://www.googletagmanager.com"));
+
+  // Validar SHA-256 dinamico de todos scripts inline no post nacional
+  const inlineMatches = [...nacHtml.matchAll(/<script>(?!.*type="application\/ld\+json")([\s\S]*?)<\/script>/g)];
+  const nacCsp = nacRes.headers.get("Content-Security-Policy") || "";
+  let allInlineHashed = inlineMatches.length >= 2;
+  for (const m of inlineMatches) {
+    const dg = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1]));
+    const tok = `sha256-${btoa(String.fromCharCode(...new Uint8Array(dg)))}`;
+    if (!nacCsp.includes(`'${tok}'`)) allInlineHashed = false;
+  }
+  check("fase2 csp dinamico bate com todos scripts inline", allInlineHashed);
+
+  // White Label opcional: desligado por padrao, pt-BR/BRL quando ativo sem duplicar Drive
+  check("fase2 whitelabel desligado por padrao", !nacHtml.includes('class="wl-slot'));
+  const wlHtml = await (await worker.fetch(new Request(SITE + "/post/maceio-nacional/"), {
+    ...affEnv,
+    TRAVELPAYOUTS_WHITELABEL_URL: "https://wl.tp.media/search",
+  }, {})).text();
+  check("fase2 whitelabel pt-BR e BRL", wlHtml.includes("locale=pt-BR") && wlHtml.includes("currency=BRL"));
+  check("fase2 whitelabel fallback e nao duplica drive", wlHtml.includes("Abrir buscador") && (wlHtml.match(/emrld\.ltd\/NTc0Nzcw\.js\?t=574770/g) || []).length === 1);
+
+  // ===== Fechamento da Revisão da Fase 2 =====
+  const tpx1 = buildAffiliateUrl("https://aviasales.tpx.lv/DemoCode1", {
+    slug: "maceio-nacional", position: "como_chegar", programId: "aviasales", marker: "574770",
+  });
+  const tpx2 = buildAffiliateUrl("https://klook.tpx.lv/DemoCode2", {
+    slug: "maceio-nacional", position: "passeios", programId: "klook", marker: "574770",
+  });
+  const tpxNoDup = buildAffiliateUrl("https://klook.tpx.lv/DemoCode2?sub_id=custom_id", {
+    slug: "maceio-nacional", position: "passeios", programId: "klook", marker: "574770",
+  });
+  check("rev2 tpx.lv preserva link + sub_id sem marker extra", tpx1 === "https://aviasales.tpx.lv/DemoCode1?sub_id=maceio-nacional_como_chegar_aviasales" && tpx2 === "https://klook.tpx.lv/DemoCode2?sub_id=maceio-nacional_passeios_klook");
+  check("rev2 tpx.lv nao duplica sub_id", tpxNoDup === "https://klook.tpx.lv/DemoCode2?sub_id=custom_id");
+
+  const disabledIds = Object.values(AFFILIATE_PROGRAMS).filter((p) => !p.enabled).map((p) => p.id);
+  check("rev2 29 desativados sem duplicidade e booking off", disabledIds.length === 29 && new Set(disabledIds).size === 29 && HOTEL_BOOKING_ENABLED === false && ["booking", "agoda", "expedia", "hotellook", "hostelworld"].every((id) => AFFILIATE_PROGRAMS[id].enabled === false));
+
+  check("rev2 drive lgpd e unico", DRIVE_INLINE.includes('tp-consent') && DRIVE_INLINE.includes('tp:consent-granted') && DRIVE_INLINE.includes('data-tp-drive="1"'));
+  const autoGaHtml = await (await worker.fetch(new Request(SITE + "/"), { GA4_MEASUREMENT_ID: "G-AUTOTEST1" }, {})).text();
+  check("rev2 ga4 auto-ativo quando GA4_MEASUREMENT_ID setado", autoGaHtml.includes('id="lgpd-consent"') && autoGaHtml.includes('G-AUTOTEST1') && autoGaHtml.includes('tp:consent-granted'));
+
+  // ===== Fase 3: UI/UX Mobile-First, Confiança E-E-A-T, Descoberta e Newsletter =====
+  check("fase3 toc mobile recolhivel e desktop sticky", post.includes('class="card toc toc-mobile') && post.includes('toc-sticky p-3 d-none d-lg-block'));
+  check("fase3 resumo rapido oculto sem structured_meta", !post.includes('class="quick-summary'));
+  check("fase3 pubmed oculto em post urbano", !post.includes('scientific-references'));
+
+  const natHtml = await (await worker.fetch(new Request(SITE + "/post/trilha-chapada/"), {}, {})).text();
+  check("fase3 resumo rapido renderizado com structured_meta", natHtml.includes('class="quick-summary') && natHtml.includes('Alto Paraíso de Goiás · GO') && natHtml.includes('R$ 300/dia'));
+  check("fase3 fontes oficiais e pubmed em ecoturismo", natHtml.includes('Fontes oficiais de referência') && natHtml.includes('https://www.gov.br/icmbio/') && natHtml.includes('scientific-references'));
+  check("fase3 editorial sem autor, share topo/fim, voltar ao topo e relacionados", post.includes('Informações editoriais') && !post.includes('Sobre o autor') && !post.includes('Lucas Emmanuel') && (post.match(/data-copy-url=/g) || []).length === 2 && post.includes('id="back-to-top"') && (post.match(/Ler artigo completo/g) || []).length >= 3);
+
+  const searchHtml = await (await worker.fetch(new Request(SITE + "/buscar?q=Gramado"), {}, {})).text();
+  check("fase3 busca SSR", searchHtml.includes('data-track-search="1"') && searchHtml.includes('Roteiro de 3 Dias em Gramado'));
+  const catHtml = await (await worker.fetch(new Request(SITE + "/categoria/roteiros/"), {}, {})).text();
+  check("fase3 categorias SSR", catHtml.includes('Roteiros') && catHtml.includes('/categorias'));
+  const destHtml = await (await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {})).text();
+  check("fase3 hub destino SSR", destHtml.includes('Hub de destino') && destHtml.includes('Roteiro de 3 Dias em Gramado'));
+
+  const nlPostRes = await worker.fetch(new Request(SITE + "/newsletter", {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: "email=viajante%40exemplo.com&consent_lgpd=1&source_slug=roteiro-de-3-dias-em-gramado",
+  }), {}, {});
+  check("fase3 newsletter lgpd 302 ok", nlPostRes.status === 302 && (nlPostRes.headers.get("Location") || "").includes("nl=ok"));
+
+  // Validar SHA-256 dinamico tambem no post de ecoturismo
+  const natScripts = [...natHtml.matchAll(/<script>(?!.*type="application\/ld\+json")([\s\S]*?)<\/script>/g)];
+  const natResObj = await worker.fetch(new Request(SITE + "/post/trilha-chapada/"), {}, {});
+  const natCsp = natResObj.headers.get("Content-Security-Policy") || "";
+  let natHashed = natScripts.length >= 2;
+  for (const m of natScripts) {
+    const dg = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1]));
+    const tok = `sha256-${btoa(String.fromCharCode(...new Uint8Array(dg)))}`;
+    if (!natCsp.includes(`'${tok}'`)) natHashed = false;
+  }
+  check("fase3 csp dinamico bate em todos scripts", natHashed);
+
+  // ===== Fase 4: SEO Técnico, compact=true, Anti-duplicação, Imagens e KV Cache =====
+  check("fase4 iata ORD e MDW liberados", VALID_IATA_CODES.has("ORD") && VALID_IATA_CODES.has("MDW"));
+
+  const listUrls = fetchedApiUrls.filter((u) => u.includes("/posts?"));
+  check("fase4 home/sitemap/rss/llms usam compact=true", listUrls.length >= 4 && listUrls.every((u) => u.includes("compact=true")));
+
+  fetchedApiUrls.length = 0;
+  await worker.fetch(new Request(SITE + "/tag/gramado/"), {}, {});
+  check("fase4 tag page consulta api com tag e compact=true", fetchedApiUrls.some((u) => u.includes("compact=true") && u.includes("tag=gramado")));
+
+  const gscEnvHtml = await (await worker.fetch(new Request(SITE + "/"), { GOOGLE_SITE_VERIFICATION: "ENV_GSC_TOKEN" }, {})).text();
+  const gscEmptyHtml = await (await worker.fetch(new Request(SITE + "/"), { GOOGLE_SITE_VERIFICATION: "" }, {})).text();
+  check("fase4 gsc configuravel via env", gscEnvHtml.includes('content="ENV_GSC_TOKEN"') && !gscEmptyHtml.includes('name="google-site-verification"'));
+
+  check("fase4 twitter e article meta tags", post.includes('name="twitter:title"') && post.includes('name="twitter:description"') && post.includes('property="article:published_time"') && post.includes('property="article:modified_time"'));
+  check("fase4 FAQPage so quando ha FAQ real", post.includes('"@type":"FAQPage"') && !nacHtml.includes('"@type":"FAQPage"'));
+
+  const tagEmptyRes = await worker.fetch(new Request(SITE + "/tag/nao-existe/"), {}, {});
+  const catEmptyRes = await worker.fetch(new Request(SITE + "/categoria/vazia/"), {}, {});
+  const destHubRes = await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {});
+  const destHubHtml = await destHubRes.text();
+  check("fase4 hubs vazios ou duplicados tem noindex", tagEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && catEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && destHubRes.headers.get("X-Robots-Tag") === "noindex, follow" && destHubHtml.includes('rel="canonical" href="' + SITE + '/tag/gramado/"'));
+
+  check("fase4 imagens relacionadas com width height decoding", post.includes('width="960" height="540" loading="lazy" decoding="async"'));
+
+  // Cache KV opcional (BLOG_CACHE) + fallback KV-STALE
+  const kvMap = new Map();
+  const mockKv = {
+    async get(k) { return kvMap.get(k) ?? null; },
+    async put(k, v) { kvMap.set(k, v); },
+  };
+  const kvEnv = { BLOG_CACHE: mockKv };
+  const kvPending = [];
+  const kvCtx = { waitUntil(p) { kvPending.push(Promise.resolve(p)); return p; } };
+  const kvMiss = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
+  await Promise.all(kvPending);
+  const kvHit = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
+  check("fase4 kv cache miss depois hit", kvMiss.status === 200 && kvHit.status === 200 && kvHit.headers.get("X-Cache") === "KV-HIT");
+
+  // Remove chave primaria KV e simula erro 502 da API -> deve retornar KV-STALE
+  for (const k of [...kvMap.keys()]) {
+    if (k.startsWith("kv:v10:")) kvMap.delete(k);
+  }
+  const origFetchKv = globalThis.fetch;
+  globalThis.fetch = async () => jsonResponse({ detail: "Render down" }, 502);
+  const kvStale = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
+  globalThis.fetch = origFetchKv;
+  check("fase4 kv fallback stale 200", kvStale.status === 200 && kvStale.headers.get("X-Cache") === "KV-STALE");
 
   process.exit(failures ? 1 : 0);
 }

@@ -5,6 +5,7 @@ hash salvo no banco (trocado pelo próprio painel) → ADMIN_PASSWORD_HASH do
 ambiente → ADMIN_KEY (legado). Nenhuma senha em texto puro é armazenada.
 ADMIN_KEY é também o segredo de assinatura dos tokens (máquina/CI).
 """
+import logging
 import secrets
 
 import bcrypt
@@ -18,6 +19,7 @@ from app.models import AppSetting
 from app.routers.deps import make_admin_token, require_admin
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+logger = logging.getLogger(__name__)
 
 ADMIN_PASSWORD_KEY = "admin_password_hash"
 DEFAULT_ADMIN_PASSWORD = "123"  # trocada no 1º login pelo painel
@@ -70,7 +72,10 @@ def _password_matches(password: str, settings, stored: str | None) -> bool:
 
 
 def seed_admin_password() -> None:
-    """Cria a senha inicial no banco (login admin/123) para o primeiro acesso."""
+    """Cria a senha inicial no banco (login admin/123) apenas fora de produção."""
+    if get_settings().environment == "production":
+        logger.warning("seed_admin_password ignorado em produção: configure ADMIN_PASSWORD_HASH ou ADMIN_KEY.")
+        return
     db = SessionLocal()
     try:
         if db.get(AppSetting, ADMIN_PASSWORD_KEY) is None:

@@ -13,6 +13,45 @@ class KitItem(BaseModel):
     query: str = Field(min_length=1, max_length=120)
 
 
+class TravelMeta(BaseModel):
+    is_international: bool = False
+    iata_code: str = ""
+    verified_programs: list[str] = []
+    verified_at: str | None = None
+    offer_links: dict[str, str] = {}
+
+
+class StructuredMeta(BaseModel):
+    destination: str = ""
+    state: str = ""
+    coordinates: str = ""
+    best_season: str = ""
+    duration: str = ""
+    budget_estimate: str = ""
+    budget_collected_at: str = ""
+    bases: list[str] = []
+    needs_car: bool | None = None
+    where_to_stay: list[str] = []
+    where_to_eat: list[str] = []
+    tours: list[str] = []
+    transport: str = ""
+    author_name: str = ""
+    author_bio: str = ""
+    reviewer_name: str = ""
+    official_sources: list[str] = []
+
+
+class NewsletterSubscribeRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=255)
+    consent_lgpd: bool = False
+    source_slug: str = Field(default="", max_length=240)
+
+
+class NewsletterSubscribeResponse(BaseModel):
+    status: str
+    email: str
+
+
 class CategoryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str | None = None
@@ -38,6 +77,8 @@ class PostBase(BaseModel):
     keywords: list[str] = []
     tags: list[str] = []
     kit_recommendations: list[KitItem] = []
+    travel_meta: TravelMeta = Field(default_factory=TravelMeta)
+    structured_meta: StructuredMeta = Field(default_factory=StructuredMeta)
     meta_title: str = ""
     meta_description: str = ""
     category_id: int | None = None
@@ -59,6 +100,8 @@ class PostUpdate(BaseModel):
     keywords: list[str] | None = None
     tags: list[str] | None = None
     kit_recommendations: list[KitItem] | None = None
+    travel_meta: TravelMeta | None = None
+    structured_meta: StructuredMeta | None = None
     meta_title: str | None = None
     meta_description: str | None = None
     category_id: int | None = None
@@ -91,6 +134,8 @@ class PostRead(BaseModel):
     keywords: list[str]
     tags: list[str]
     kit_recommendations: list[KitItem]
+    travel_meta: TravelMeta = Field(default_factory=TravelMeta)
+    structured_meta: StructuredMeta = Field(default_factory=StructuredMeta)
     meta_title: str
     meta_description: str
     is_ai_generated: bool
@@ -111,6 +156,19 @@ class PostRead(BaseModel):
             except (ValueError, json.JSONDecodeError):
                 return []
         return value
+
+    @field_validator("travel_meta", "structured_meta", mode="before")
+    @classmethod
+    def parse_json_dict(cls, value):
+        if isinstance(value, str):
+            if not value.strip():
+                return {}
+            try:
+                parsed = json.loads(value)
+                return parsed if isinstance(parsed, dict) else {}
+            except (ValueError, json.JSONDecodeError):
+                return {}
+        return value or {}
 
 
 class GenerateRequest(BaseModel):

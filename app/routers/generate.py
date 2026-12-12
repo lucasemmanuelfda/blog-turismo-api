@@ -71,8 +71,9 @@ def _to_post(
     )
 
     urls = image_urls(topic, tags=data.get("tags"))
-    content, cover = insert_images(data["content"], urls)
+    content, cover = insert_images(data["content"], urls, title=data["title"])
     content = add_attribution(content, urls)
+    smeta = data.get("structured_meta") if isinstance(data.get("structured_meta"), dict) else {}
     post = crud.create_post(
         db,
         schemas.PostCreate(
@@ -84,12 +85,16 @@ def _to_post(
             keywords=data["keywords"],
             tags=data["tags"],
             kit_recommendations=data.get("kit_recommendations", []),
+            structured_meta=schemas.StructuredMeta(**{
+                k: v for k, v in smeta.items() if k in schemas.StructuredMeta.model_fields
+            }),
             meta_title=data["meta_title"] or data["title"],
             meta_description=data["meta_description"] or data["summary"][:155],
             category_id=category.id if category else None,
         ),
     )
-    post.cover_image = cover or data.get("image_prompt", "")
+    post.cover_image = cover or None
+    post.image_prompt = data.get("image_prompt") or None
     post.is_ai_generated = True
     db.commit()
     db.refresh(post)
@@ -203,7 +208,7 @@ def generate_daily(
         if len(valid_topics) >= limit:
             break
 
-    selected_topics = valid_topics if valid_topics else [t.strip() for t in topics[:limit]]
+    selected_topics = valid_topics
 
     for i, topic in enumerate(selected_topics):
         scheduled_at = now + timedelta(hours=24 + i * 6) if publish else None

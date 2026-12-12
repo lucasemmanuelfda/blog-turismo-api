@@ -11,8 +11,6 @@ class Settings(BaseSettings):
     )
 
     environment: str = "development"
-    host: str = "0.0.0.0"
-    port: int = 8000
 
     admin_key: str = ""
     # Nome de usuário do painel (rota obscura no worker, ver worker/worker.js).
@@ -37,10 +35,22 @@ class Settings(BaseSettings):
     ai_model: str = ""
     ai_language: str = "pt-BR"
 
+    # Provedor secundário opcional (OpenRouter/outro)
+    ai_secondary_base_url: str = ""
+    ai_secondary_api_key: str = ""
+    ai_secondary_model: str = ""
+
     # Provedor reserva (ex.: Groq grátis) usado quando o principal falha
     ai_fallback_base_url: str = ""
     ai_fallback_api_key: str = ""
     ai_fallback_model: str = ""
+
+    # Provedores gratuitos extras (fail-open): GitHub Models e Cloudflare Workers AI
+    github_models_token: str = ""
+    github_models_model: str = "gpt-4o-mini"
+    cf_ai_account_id: str = ""
+    cf_ai_api_token: str = ""
+    cf_ai_model: str = "@cf/meta/llama-3.1-8b-instruct"
 
     publish_interval_minutes: int = 10
     max_posts_per_day: int = 2

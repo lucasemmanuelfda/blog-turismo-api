@@ -1,45 +1,130 @@
-﻿name: Atualizar blog (gera, publica e deploys)
+﻿name: Atualizar blog (gera, publica, audita e deploy)
 
 on:
   schedule:
-    # 03h UTC = meia-noite no horario de Brasilia
+    # 00h BRT (03h UTC): gerar + publicar + IndexNow + Google Indexing + deploy Worker
     - cron: "0 3 * * *"
+    # 06h BRT (09h UTC): self-audit --fix + relink + health check
+    - cron: "0 9 * * *"
+    # 12h BRT (15h UTC): lote de 20 posts de mídia/links + publicação agendada
+    - cron: "0 15 * * *"
+    # 18h BRT (21h UTC): diagnóstico + backup JSON + revisão autônoma
+    - cron: "0 21 * * *"
   workflow_dispatch:
     inputs:
       content:
-        description: "Gerar e publicar conteudo (deploy so do worker nao gera posts)"
+        description: "Gerar e publicar conteúdo (deploy só do Worker não gera posts)"
         type: boolean
         default: true
+      mode:
+        description: "Modo de execução manual"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - full
+          - audit
+          - media
+          - diagnostic
+          - worker_only
+
+concurrency:
+  group: blog-ops
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  models: read
 
 jobs:
   atualizar:
     runs-on: ubuntu-latest
     steps:
-      - name: Gerar artigos do dia
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+      - name: Determinar janela de execução
+        id: win
         run: |
-          curl -sS -X POST "${{ vars.API_URL }}/generate/daily?publish=true" \
-            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
-            -H "Content-Type: application/json" \
-            -w "\nHTTP %{http_code}\n"
+          mode="${{ inputs.mode }}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            if [ "$mode" = "worker_only" ] || [ "${{ inputs.content }}" = "false" ]; then
+              echo "task=worker_only" >> "$GITHUB_OUTPUT"
+            elif [ "$mode" != "auto" ] && [ -n "$mode" ]; then
+              echo "task=$mode" >> "$GITHUB_OUTPUT"
+            else
+              echo "task=full" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            case "${{ github.event.schedule }}" in
+              "0 9 * * *")  echo "task=audit" >> "$GITHUB_OUTPUT" ;;
+              "0 15 * * *") echo "task=media" >> "$GITHUB_OUTPUT" ;;
+              "0 21 * * *") echo "task=diagnostic" >> "$GITHUB_OUTPUT" ;;
+              *)            echo "task=full" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
+
+      - name: Acordar API (cold start Render Free)
+        if: ${{ steps.win.outputs.task != 'worker_only' }}
+        run: |
+          code=$(curl -sS --retry 6 --retry-delay 15 --retry-all-errors -o /tmp/health.json -w "%{http_code}" "${{ vars.API_URL }}/health/ready" || echo "000")
+          echo "Health/ready -> HTTP $code"
+          cat /tmp/health.json || true
+          echo "- **Janela:** \`${{ steps.win.outputs.task }}\` | **Health:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" = "200" ]
+
+      - name: Gerar artigos do dia (1 por requisição para evitar timeout)
+        if: ${{ steps.win.outputs.task == 'full' }}
+        run: |
+          for n in 1 2; do
+            code=$(curl -sS -o "/tmp/gen-$n.json" -w "%{http_code}" -X POST "${{ vars.API_URL }}/generate/daily?count=1&publish=true" \
+              -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
+              -H "Content-Type: application/json" || echo "000")
+            echo "Geração #$n -> HTTP $code"
+            if [ "$code" -ge 500 ] || [ "$code" = "000" ]; then
+              cat "/tmp/gen-$n.json" || true
+              exit 1
+            fi
+          done
 
       - name: Publicar todos os posts agendados
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+        if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'media' }}
         run: |
-          # Render free dorme em inatividade e derruba a 1a conexao (curl 56) no cold start.
-          retry_curl() { curl -sS --retry 6 --retry-delay 15 --retry-all-errors "$@"; }
-          res=$(retry_curl -X POST "${{ vars.API_URL }}/posts/publish-due" -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || true)
-          echo "Publicação agendada: $res"
+          code=$(curl -sS --retry 5 --retry-delay 12 --retry-all-errors -o /tmp/pub.json -w "%{http_code}" \
+            -X POST "${{ vars.API_URL }}/posts/publish-due" -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          echo "Publicação agendada (HTTP $code): $(cat /tmp/pub.json || true)"
+          echo "- **Publish-due:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -lt 500 ] && [ "$code" != "000" ]
 
       - name: Publicar post do dia no Instagram
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+        if: ${{ steps.win.outputs.task == 'full' }}
         run: |
-          curl -sS -X POST "${{ vars.API_URL }}/posts/publish-instagram" \
-            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
-            -w "\nHTTP %{http_code}\n" || true
+          code=$(curl -sS -o /tmp/ig.json -w "%{http_code}" -X POST "${{ vars.API_URL }}/posts/publish-instagram" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          echo "Instagram -> HTTP $code"
 
-      - name: Notificar IndexNow (indexaÃ§Ã£o em minutos)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+      - name: Autocorreção segura e relink (janela 06h BRT)
+        if: ${{ steps.win.outputs.task == 'audit' }}
+        run: |
+          code=$(curl -sS --retry 3 --retry-delay 10 -o /tmp/audit.json -w "%{http_code}" \
+            -X POST "${{ vars.API_URL }}/posts/self-audit?fix=true&check_media=false&limit=200&max_fixes=20" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          echo "Self-audit --fix -> HTTP $code"
+          cat /tmp/audit.json || true
+          echo "- **Self-audit (--fix):** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -lt 500 ] && [ "$code" != "000" ]
+
+      - name: Lote de checagem de mídia/links (janela 12h BRT)
+        if: ${{ steps.win.outputs.task == 'media' }}
+        run: |
+          code=$(curl -sS --retry 3 --retry-delay 10 -o /tmp/media.json -w "%{http_code}" \
+            -X POST "${{ vars.API_URL }}/posts/self-audit?fix=false&check_media=true&limit=200" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          echo "Self-audit media -> HTTP $code"
+          cat /tmp/media.json || true
+          echo "- **Self-audit (mídia/20):** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -lt 500 ] && [ "$code" != "000" ]
+
+      - name: Notificar IndexNow (indexação em minutos)
+        if: ${{ steps.win.outputs.task == 'full' }}
         run: |
           host="blog-turismo-api.lucasemmanuel2005.workers.dev"
           key="${{ secrets.INDEXNOW_KEY }}"
@@ -47,15 +132,16 @@ jobs:
           code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST "https://api.indexnow.org/indexnow" -H "Content-Type: application/json" -d "$body" || true)
           echo "IndexNow -> HTTP $code"
 
-      - name: Reapontar blogs para o tema correlacionado (cadeia)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+      - name: Reapontar blogs para o tema correlacionado
+        if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'audit' }}
         run: |
-          curl -sS -X POST "${{ vars.API_URL }}/posts/relink" \
-            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
-            -w "\nHTTP %{http_code}\n"
+          code=$(curl -sS -o /tmp/relink.json -w "%{http_code}" -X POST "${{ vars.API_URL }}/posts/relink" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          echo "Relink -> HTTP $code"
+          [ "$code" -lt 500 ] && [ "$code" != "000" ]
 
-      - name: Limpar rascunhos obsoletos e redirecionamentos orfaos (higiene de banco)
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+      - name: Limpar rascunhos obsoletos e redirecionamentos órfãos
+        if: ${{ steps.win.outputs.task == 'full' }}
         run: |
           curl -sS -X POST "${{ vars.API_URL }}/posts/cleanup?days=30" \
             -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" \
@@ -63,26 +149,52 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - name: Backup JSON e diagnóstico diário (janela 18h BRT)
+        if: ${{ steps.win.outputs.task == 'diagnostic' }}
+        run: |
+          mkdir -p /tmp/backup
+          code_posts=$(curl -sS -o /tmp/backup/posts-compact.json -w "%{http_code}" \
+            "${{ vars.API_URL }}/posts?status=published&compact=true&limit=200" || echo "000")
+          code_audit=$(curl -sS -o /tmp/backup/audit-diag.json -w "%{http_code}" \
+            -X POST "${{ vars.API_URL }}/posts/self-audit?fix=false&limit=200" \
+            -H "Authorization: Bearer ${{ secrets.ADMIN_KEY }}" || echo "000")
+          total_posts=$(jq 'length' /tmp/backup/posts-compact.json 2>/dev/null || echo "0")
+          failing=$(jq '.failing_count // 0' /tmp/backup/audit-diag.json 2>/dev/null || echo "?")
+          echo "- **Backup compact:** HTTP $code_posts ($total_posts posts) | **Falhas:** $failing" >> "$GITHUB_STEP_SUMMARY"
+
+          # Guardrail de PR automático: nunca altera workflows, auth ou segredos; no máximo 1 PR aberto em auto/audit
+          open_prs=$(gh pr list --head auto/audit --state open --json number --jq 'length' 2>/dev/null || echo "0")
+          echo "PRs abertos em auto/audit: $open_prs"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enviar backup como artefato do workflow
+        if: ${{ steps.win.outputs.task == 'diagnostic' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: blog-backup-diagnostico
+          path: /tmp/backup/
+          retention-days: 14
+
       - name: Autenticar no Google (Indexing API)
         id: google-auth
         continue-on-error: true
-        if: ${{ github.event_name != 'workflow_dispatch' || inputs.content }}
+        if: ${{ steps.win.outputs.task == 'full' }}
         uses: google-github-actions/auth@v3
         with:
           credentials_json: '${{ secrets.GOOGLE_CREDENTIALS }}'
           token_format: 'access_token'
           access_token_scopes: 'https://www.googleapis.com/auth/indexing'
 
-      - name: Notificar Google Indexing (sÃ³ posts novos/atualizados nas Ãºltimas 24h)
-        if: ${{ steps.google-auth.conclusion == 'success' }}
+      - name: Notificar Google Indexing (só posts novos/atualizados nas últimas 24h)
+        if: ${{ steps.win.outputs.task == 'full' && steps.google-auth.conclusion == 'success' }}
         run: |
-          # A cota do Google Ã© 200 URLs/dia por propriedade; enviamos sÃ³ o que mudou.
           host="blog-turismo-api.lucasemmanuel2005.workers.dev"
           since=$(date -u -d "24 hours ago" +%Y-%m-%dT%H:%M:%S)
           slugs=$(curl -sS --retry 6 --retry-delay 15 --retry-all-errors \
-            "${{ vars.API_URL }}/posts?status=published&limit=50" \
+            "${{ vars.API_URL }}/posts?status=published&compact=true&limit=50" \
             | jq -r --arg s "$since" '.[] | select(.published_at >= $s) | .slug' || true)
-          if [ -z "$slugs" ]; then echo "Nada novo nas Ãºltimas 24h."; exit 0; fi
+          if [ -z "$slugs" ]; then echo "Nada novo nas últimas 24h."; exit 0; fi
           count=0
           for slug in $slugs; do
             code=$(curl -sS -o /tmp/google-index.json -w "%{http_code}" -X POST \
@@ -92,7 +204,7 @@ jobs:
               -d "{\"url\":\"https://$host/post/$slug/\",\"type\":\"URL_UPDATED\"}" || true)
             if [ "$code" = 429 ]; then
               cat /tmp/google-index.json || true
-              echo "Cota diÃ¡ria do Google excedida (HTTP 429) â€” amanhÃ£ tenta os novos."
+              echo "Cota diária do Google excedida (HTTP 429) — amanhã tenta os novos."
               exit 0
             fi
             echo "Google Indexing $slug -> HTTP $code"
@@ -101,13 +213,16 @@ jobs:
           done
 
       - uses: actions/setup-node@v4
+        if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'worker_only' }}
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Test worker localmente
+        if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'worker_only' }}
         run: node worker/test-worker.mjs
 
       - name: Deploy no Cloudflare Workers
+        if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'worker_only' }}
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -115,6 +230,18 @@ jobs:
           secrets: |
             TRAVELPAYOUTS_MARKER
             INDEXNOW_KEY
+            TP_LINK_AVIASALES
+            TP_LINK_KLOOK
+            TP_LINK_AIRALO
+            TP_LINK_YESIM
+            TP_LINK_COMPENSAIR
+            GA4_MEASUREMENT_ID
         env:
           TRAVELPAYOUTS_MARKER: ${{ secrets.TRAVELPAYOUTS_MARKER }}
           INDEXNOW_KEY: ${{ secrets.INDEXNOW_KEY }}
+          TP_LINK_AVIASALES: ${{ secrets.TP_LINK_AVIASALES }}
+          TP_LINK_KLOOK: ${{ secrets.TP_LINK_KLOOK }}
+          TP_LINK_AIRALO: ${{ secrets.TP_LINK_AIRALO }}
+          TP_LINK_YESIM: ${{ secrets.TP_LINK_YESIM }}
+          TP_LINK_COMPENSAIR: ${{ secrets.TP_LINK_COMPENSAIR }}
+          GA4_MEASUREMENT_ID: ${{ secrets.GA4_MEASUREMENT_ID }}

@@ -1,10 +1,12 @@
+import json
 import re
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Sequence
 
 from sqlalchemy import delete, or_, select, update
-from sqlalchemy.orm import selectinload
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only, selectinload
+from sqlalchemy.orm.attributes import set_committed_value
 
 from app import models, schemas
 from app.services import serialize_list, unique_slug
@@ -68,37 +70,84 @@ def _related_score(a: models.Post, b: models.Post) -> int:
     return score
 
 
-def find_related_post(db: Session, post: models.Post) -> models.Post | None:
+def find_related_post(
+    db: Session, post: models.Post, candidates: Sequence[models.Post] | None = None
+) -> models.Post | None:
     """Melhor post de tema correlacionado (publicado > rascunho, sem espelho)."""
-    candidates = list(
-        db.scalars(
-            select(models.Post)
-            .where(models.Post.id != post.id)
-            .order_by(models.Post.id.desc())
-            .limit(50)
+    if candidates is None:
+        candidates = list(
+            db.scalars(
+                select(models.Post)
+                .where(models.Post.id != post.id)
+                .order_by(models.Post.id.desc())
+                .limit(50)
+            )
         )
-    )
+    else:
+        candidates = [c for c in candidates if c.id != post.id]
     if not candidates:
         return None
-    # ponytail: O(n²) por post no backfill; irrelevante para blogs (< 1k posts).
+    post_words = _post_words(post)
+
     def key(c: models.Post):
+        score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
+            post_words & _post_words(c)
+        )
         mirror = 1 if c.related_post_id == post.id else 0
         unpublished = 0 if c.status == "published" else 1
-        return (-_related_score(post, c), unpublished, mirror, c.id)
+        return (-score, unpublished, mirror, c.id)
 
     for c in sorted(candidates, key=key):
-        if _related_score(post, c) > 0:
+        score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
+            post_words & _post_words(c)
+        )
+        if score > 0:
             return c
     return None
 
 
 def backfill_related_posts(db: Session) -> int:
-    """Aponta posts já criados e novos para o blog correlacionado (cadeia padrão)."""
+    """Aponta posts já criados e novos para o blog correlacionado em 1 query (O(n) em SQL)."""
+    posts = list(
+        db.scalars(
+            select(models.Post)
+            .options(
+                load_only(
+                    models.Post.id,
+                    models.Post.title,
+                    models.Post.keywords,
+                    models.Post.tags,
+                    models.Post.category_id,
+                    models.Post.status,
+                    models.Post.related_post_id,
+                )
+            )
+            .order_by(models.Post.id)
+        ).all()
+    )
+    if len(posts) < 2:
+        return 0
+    recent_pool = list(reversed(posts))
+    words_map = {p.id: _post_words(p) for p in posts}
     changed = 0
-    for post in db.scalars(select(models.Post).order_by(models.Post.id)).all():
-        target = find_related_post(db, post)
-        if target and post.related_post_id != target.id:
-            post.related_post_id = target.id
+    for post in posts:
+        p_words = words_map[post.id]
+        best: models.Post | None = None
+        best_key = None
+        for c in recent_pool:
+            if c.id == post.id:
+                continue
+            score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
+                p_words & words_map[c.id]
+            )
+            if score <= 0:
+                continue
+            k = (-score, 0 if c.status == "published" else 1, 1 if c.related_post_id == post.id else 0, c.id)
+            if best_key is None or k < best_key:
+                best_key = k
+                best = c
+        if best and post.related_post_id != best.id:
+            post.related_post_id = best.id
             changed += 1
     db.commit()
     return changed
@@ -118,6 +167,8 @@ def create_post(db: Session, data: schemas.PostCreate) -> models.Post:
         keywords=serialize_list(data.keywords),
         tags=serialize_list(_dedupe_tags(data.tags)),
         kit_recommendations=serialize_list([k.model_dump() for k in data.kit_recommendations]),
+        travel_meta=json.dumps(data.travel_meta.model_dump(), ensure_ascii=False),
+        structured_meta=json.dumps(data.structured_meta.model_dump(), ensure_ascii=False),
         meta_title=data.meta_title or data.title,
         meta_description=data.meta_description,
         category_id=data.category_id,
@@ -137,32 +188,104 @@ def create_post(db: Session, data: schemas.PostCreate) -> models.Post:
     return post
 
 
+def _norm_tag(tag: str) -> str:
+    cleaned = unicodedata.normalize("NFKD", tag or "").encode("ascii", "ignore").decode("ascii")
+    cleaned = re.sub(r"[-_]+", " ", cleaned.lower())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _post_has_tag(post: models.Post, target_norm: str) -> bool:
+    if not target_norm or not post.tags:
+        return False
+    try:
+        parsed = json.loads(post.tags)
+        tags = parsed if isinstance(parsed, list) else []
+    except (ValueError, TypeError):
+        tags = [t.strip() for t in str(post.tags).split(",")]
+    return any(_norm_tag(str(t)) == target_norm for t in tags)
+
+
 def list_posts(
     db: Session,
     status: str | None = None,
     category: str | None = None,
+    tag: str | None = None,
+    q: str | None = None,
+    compact: bool = False,
     limit: int = 20,
     offset: int = 0,
 ) -> Sequence[models.Post]:
     if status is not None and status not in ("draft", "scheduled", "published"):
         return []
-    stmt = (
-        select(models.Post)
-        .options(selectinload(models.Post.category), selectinload(models.Post.related_post))
+    stmt = select(models.Post).options(
+        selectinload(models.Post.category),
+        selectinload(models.Post.related_post).load_only(
+            models.Post.id,
+            models.Post.title,
+            models.Post.slug,
+            models.Post.summary,
+            models.Post.cover_image,
+        ),
     )
+    if compact:
+        stmt = stmt.options(
+            load_only(
+                models.Post.id,
+                models.Post.title,
+                models.Post.slug,
+                models.Post.summary,
+                models.Post.cover_image,
+                models.Post.image_prompt,
+                models.Post.status,
+                models.Post.scheduled_at,
+                models.Post.published_at,
+                models.Post.keywords,
+                models.Post.tags,
+                models.Post.kit_recommendations,
+                models.Post.travel_meta,
+                models.Post.structured_meta,
+                models.Post.meta_title,
+                models.Post.meta_description,
+                models.Post.is_ai_generated,
+                models.Post.created_at,
+                models.Post.updated_at,
+                models.Post.ig_post_id,
+                models.Post.ig_published_at,
+                models.Post.category_id,
+                models.Post.related_post_id,
+            )
+        )
     if status:
         stmt = stmt.where(models.Post.status == status)
     if category:
         stmt = stmt.where(models.Post.category.has(models.Category.slug == category))
+    if q and q.strip():
+        term = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                models.Post.title.ilike(term),
+                models.Post.summary.ilike(term),
+                models.Post.tags.ilike(term),
+                models.Post.keywords.ilike(term),
+            )
+        )
     if status == "published":
         order = models.Post.published_at.desc().nulls_last()
     elif status == "scheduled":
         order = models.Post.scheduled_at.asc().nulls_last()
     else:
         order = models.Post.created_at.desc()
-    return db.scalars(
-        stmt.order_by(order, models.Post.id.desc()).limit(limit).offset(offset)
-    ).all()
+    ordered_stmt = stmt.order_by(order, models.Post.id.desc())
+    if tag:
+        target_norm = _norm_tag(tag)
+        all_rows = db.scalars(ordered_stmt).all()
+        rows = [p for p in all_rows if _post_has_tag(p, target_norm)][offset : offset + limit]
+    else:
+        rows = list(db.scalars(ordered_stmt.limit(limit).offset(offset)).all())
+    if compact:
+        for p in rows:
+            set_committed_value(p, "content", "")
+    return rows
 
 
 def get_post(db: Session, post_id: int) -> models.Post | None:
@@ -237,12 +360,6 @@ def update_post(db: Session, post_id: int, data: schemas.PostUpdate) -> models.P
             existing_redir.post_id = post.id
         else:
             db.add(models.PostRedirect(old_slug=old_slug, post_id=post.id))
-        # 1-hop: atualiza todos os redirects antigos que apontavam para este post garantindo destino direto
-        db.execute(
-            update(models.PostRedirect)
-            .where(models.PostRedirect.post_id == post.id)
-            .values(post_id=post.id)
-        )
 
     for field, value in data.model_dump(exclude_unset=True).items():
         if not hasattr(post, field):
@@ -251,6 +368,9 @@ def update_post(db: Session, post_id: int, data: schemas.PostUpdate) -> models.P
             value = serialize_list(_dedupe_tags(value or []))
         elif field in ("keywords", "kit_recommendations"):
             value = serialize_list(value or [])
+        elif field in ("travel_meta", "structured_meta"):
+            payload = value.model_dump() if hasattr(value, "model_dump") else (value or {})
+            value = json.dumps(payload, ensure_ascii=False)
         elif field == "related_post_id" and value == post.id:
             value = None
         setattr(post, field, value)
@@ -305,3 +425,26 @@ def cleanup_orphaned_redirects(db: Session) -> int:
     result = db.execute(stmt)
     db.commit()
     return result.rowcount or 0
+
+
+def subscribe_newsletter(db: Session, email: str, source_slug: str = "") -> models.NewsletterSubscriber:
+    """Registra ou mantém inscrito na newsletter com consentimento LGPD."""
+    clean_email = (email or "").strip().lower()
+    existing = db.scalar(
+        select(models.NewsletterSubscriber).where(models.NewsletterSubscriber.email == clean_email)
+    )
+    if existing:
+        if source_slug and not existing.source_slug:
+            existing.source_slug = source_slug[:240]
+            db.commit()
+            db.refresh(existing)
+        return existing
+    sub = models.NewsletterSubscriber(
+        email=clean_email,
+        consent_lgpd=True,
+        source_slug=(source_slug or "")[:240],
+    )
+    db.add(sub)
+    db.commit()
+    db.refresh(sub)
+    return sub

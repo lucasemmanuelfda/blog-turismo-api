@@ -22,7 +22,10 @@ BAD_TERMS = {
     "coat of arms", "brasao", "brasão", "escudo", "logo", "locator",
     "satellite", "satelite", "document", "esquema", "icon", ".gif",
     "infographic", "infografico", "simbolo", "símbolo", ".tif", ".tiff",
-    "lossy-page", "specimen"
+    "lossy-page", "specimen",
+    "conferencia", "conferência", "evento", "governo", "ciencia", "ciência",
+    "animal", "palestra", "entrada de", "placa", "portrait", "retrato",
+    "selo", "prefeitura", "camara", "câmara",
 }
 
 
@@ -133,11 +136,6 @@ def _wikimedia_search(keyword: str, n: int) -> list[str]:
     return out[:n]
 
 
-def has_commons_image(keyword: str) -> bool:
-    """True se o Wikimedia Commons tem foto para a palavra-chave."""
-    return bool(_wikimedia_search(keyword, 1))
-
-
 def _picsum(keyword: str, variant: int) -> str:
     return f"https://picsum.photos/seed/{quote(keyword)}-{variant}/{WIDTH}/{HEIGHT}"
 
@@ -183,22 +181,45 @@ def image_urls(topic: str, tags: list[str] | None = None, n: int = 3) -> list[st
     return urls[:n]
 
 
-def insert_images(content: str, urls: list[str]) -> tuple[str, str]:
-    """Espalha as imagens ao longo do texto e retorna (novo conteúdo, capa)."""
+def _is_table_or_list_line(line: str) -> bool:
+    s = line.lstrip()
+    return s.startswith("|") or bool(re.match(r"^(?:[-*]\s+|\d+[.)]\s+)", s))
+
+
+def insert_images(content: str, urls: list[str], title: str = "") -> tuple[str, str]:
+    """Espalha as imagens em limites seguros (fora de tabelas/listas) e retorna (conteúdo, capa)."""
     if not urls:
         return content, ""
     lines = content.split("\n")
     out: list[str] = []
     inserted = 0
     total = max(len(lines), 1)
+    base_alt = (title or "").strip() or "destino turístico"
+
     for i, line in enumerate(lines):
         out.append(line)
+        if inserted >= len(urls):
+            continue
         ratio = (i + 1) / total
-        while inserted < len(urls) and ratio >= (inserted + 1) * 0.25:
-            alt = urls[inserted].split("/")[-1].split("?")[0]
-            out.append("")
-            out.append(f"![{alt}]({urls[inserted]})")
-            inserted += 1
+        if ratio < (inserted + 1) * 0.25:
+            continue
+        # Nunca inserir dentro de tabela ou lista, nem imediatamente antes da próxima linha de tabela/lista.
+        next_line = next((lines[j] for j in range(i + 1, len(lines)) if lines[j].strip()), "")
+        if _is_table_or_list_line(line) or _is_table_or_list_line(next_line):
+            continue
+        if line.lstrip().startswith("#"):
+            continue
+        alt = f"Foto ilustrativa de {base_alt}" if inserted == 0 else f"Foto ilustrativa de {base_alt} ({inserted + 1})"
+        out.append("")
+        out.append(f"![{alt}]({urls[inserted]})")
+        inserted += 1
+
+    while inserted < len(urls):
+        alt = f"Foto ilustrativa de {base_alt}" if inserted == 0 else f"Foto ilustrativa de {base_alt} ({inserted + 1})"
+        out.append("")
+        out.append(f"![{alt}]({urls[inserted]})")
+        inserted += 1
+
     return "\n".join(out), urls[0]
 
 
