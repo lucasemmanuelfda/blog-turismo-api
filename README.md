@@ -1,116 +1,149 @@
-# Blog Turismo
+# Blog Turismo API
 
-Blog de turismo de alta performance com geração automatizada de conteúdo por IA (API FastAPI + Frontend SSR em Cloudflare Worker).
-
-## Stack e Arquitetura
-
-- **Backend**: Python 3.12, FastAPI, SQLAlchemy 2, Pydantic v2.
-- **Banco de Dados**: PostgreSQL (Supabase) em produção, SQLite ou PostgreSQL (Docker) local.
-- **IA Generativa**: Integração com qualquer API compatível com OpenAI (Google Gemini, Groq, OpenRouter).
-- **Frontend SSR**: Cloudflare Worker em JavaScript vanilla (renderização sem CDN, SEO completo, JSON-LD, sitemaps dinâmicos, robots e painel admin seguro).
-- **Infraestrutura CLI**: Totalmente gerenciável via GitHub CLI (`gh`), Cloudflare Wrangler, Render CLI e Supabase CLI.
+Este repositório mantém a API, o Worker SSR e a automação do **Blog Turismo**.  
+O sistema gera, valida, publica e monetiza guias de viagem em português (`pt-BR`).
 
 ---
 
-## Início Rápido
+## 1. Arquitetura e Stack
 
-### 1. Configuração Automática (PowerShell)
+| Camada | Tecnologia | Função |
+| :--- | :--- | :--- |
+| **API** | Python 3.12+, FastAPI, SQLAlchemy 2, Pydantic v2 | Gera, valida, armazena e serve posts (`app/`). Hospedada no Render Free. |
+| **Banco de dados** | PostgreSQL 17 (Supabase) em produção · SQLite local | Armazena posts, redirecionamentos, assinantes e configurações. |
+| **Frontend SSR** | Cloudflare Worker em JavaScript vanilla (`worker/`) | Renderiza HTML indexável, SEO, JSON-LD, feeds, busca, painel e afiliados. |
+| **Automação** | GitHub Actions ([atualizar-blog.yml](.github/workflows/atualizar-blog.yml)) | Executa geração Multi-IA, auditoria, publicação e deploy em 4 janelas diárias. |
 
-Para preparar o ambiente virtual, instalar dependências e semear o banco:
+---
+
+## 2. Estrutura do Repositório
+
+| Caminho | Conteúdo |
+| :--- | :--- |
+| `app/main.py` | Entrada da API FastAPI e inicialização de rotas e migrações. |
+| `app/models.py`, `app/database.py`, `app/schemas.py`, `app/crud.py` | Modelos ORM (`Post`, `Category`, `NewsletterSubscriber`), migração idempotente, schemas e consultas sem N+1. |
+| `app/routers/` | Endpoints de posts, geração, autenticação, newsletter LGPD e saúde (`/health/ready`). |
+| `app/services/` | Multi-IA (`ai.py`), imagens Wikimedia (`images.py`), pesquisa (`research.py`), validador/autocorretor (`validator.py`), piloto (`pilot.py`) e memória (`memory.py`). |
+| `app/cli.py` | CLI administrativa para manutenção, auditoria e piloto. |
+| `worker/worker.js` | Servidor SSR na borda Cloudflare, SEO técnico, LGPD e painel admin. |
+| `worker/affiliates.js` | Registro de programas Travelpayouts, feature flags, `Sub ID` e blocos contextuais. |
+| `worker/test-worker.mjs` | Suíte de testes automatizados do Worker sem dependências externas. |
+| `tests/` | Suíte `pytest` da API, validador, Fases 3 e 4. |
+| `.env.example` | Lista de variáveis de ambiente (sem valores secretos). |
+
+---
+
+## 3. Execução Local
+
+### Linux / macOS
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+python -m app.cli seed
+python -m uvicorn app.main:app --reload
+```
+
+### Windows (PowerShell)
 ```powershell
 .\scripts\setup.ps1
-```
-
-### 2. Rodar a API em Desenvolvimento
-
-```powershell
 .\scripts\dev.ps1
 ```
-Acesse a documentação interativa OpenAPI em: `http://127.0.0.1:8000/docs`.
+
+A documentação interativa OpenAPI abre em `http://127.0.0.1:8000/docs`.
 
 ---
 
-## CLI Unificada de Gerenciamento (`app.cli`)
+## 4. Testes Automatizados
 
-O projeto inclui uma ferramenta CLI integrada para manutenção, diagnósticos e testes:
+Execute as duas suítes antes de enviar alterações:
 
-```bash
-# Diagnóstico completo de conexões (Banco, Wikimedia Commons, IA, NewsAPI)
-python -m app.cli test-connections
-
-# Inicializar tabelas, senha de admin e categorias padrão
-python -m app.cli seed
-
-# Visualizar estatísticas do blog (posts publicados, agendados, rascunhos, categorias)
-python -m app.cli stats
-
-# Publicar posts agendados cuja data já expirou
-python -m app.cli publish-due
-
-# Recalcular links de artigos correlacionados
-python -m app.cli relink
-
-# Gerar um artigo via IA pelo terminal
-python -m app.cli generate "Roteiro de 3 dias em Bonito MS" --category "Ecoturismo"
-
-# Iniciar servidor local
-python -m app.cli serve
-```
-
----
-
-## CLIs Conectadas e Operações de Nuvem
-
-O repositório está integrado e autenticado nas seguintes ferramentas de linha de comando:
-
-- **GitHub CLI (`gh`)**:
-  ```bash
-  gh workflow list
-  gh secret list
-  ```
-- **Cloudflare Wrangler**:
-  ```bash
-  wrangler whoami
-  wrangler deploy
-  ```
-- **Render CLI**:
-  ```bash
-  render services
-  render deploys list srv-dafj6b9t0dsc73ecdtt0
-  ```
-- **Supabase CLI**:
-  ```bash
-  supabase projects list
-  supabase status
-  ```
-
----
-
-## Rodar via Docker (Opcional)
-
-Para rodar a API junto com um banco PostgreSQL 16 isolado via container:
-```bash
-docker compose up -d
-```
-A API estará disponível na porta `8000` e o banco PostgreSQL na porta `5432`.
-
----
-
-## Testes Automatizados
-
-Para rodar toda a suíte de testes (Pytest da API + Testes do Cloudflare Worker):
-```powershell
-.\scripts\test.ps1
-```
-
-Ou individualmente:
 ```bash
 # Testes da API (Python)
-python -m pytest tests
+PYTHONPATH=. .venv/bin/pytest tests -v
 
-# Testes do Worker (Node.js)
+# Sintaxe e testes do Cloudflare Worker (Node.js)
+node --check worker/affiliates.js && node --check worker/worker.js
 node worker/test-worker.mjs
 ```
+
+---
+
+## 5. CLI Unificada (`python -m app.cli`)
+
+| Comando | Ação |
+| :--- | :--- |
+| `test-connections` | Testa conexão com banco, Wikimedia Commons, IA e pesquisa. |
+| `seed` | Cria tabelas, aplica migrações, cria senha inicial e categorias padrão. |
+| `stats` | Mostra contagem de posts publicados, agendados e rascunhos. |
+| `publish-due` | Publica posts agendados com data vencida. |
+| `relink` | Recalcula artigos relacionados em consulta única. |
+| `cleanup --days 30` | Remove rascunhos antigos e redirecionamentos órfãos. |
+| `generate "Tema"` | Gera um novo rascunho com pesquisa e revisão Multi-IA. |
+| `daily --count 1` | Gera o lote diário de posts. |
+| `self-audit [--fix] [--check-media]` | Audita posts publicados e corrige problemas determinísticos com trava de segurança. |
+| `apply-pilot [--dry-run] [--backup arquivo.json] [--supabase-remote REF]` | Aplica metadados verificados do piloto de forma idempotente com backup prévio. |
+| `serve` | Inicia o servidor FastAPI local. |
+
+---
+
+## 6. Monetização e Privacidade (LGPD)
+
+### Afiliados (Travelpayouts e Amazon)
+- **Travelpayouts:** apenas os 25 programas liberados têm `enabled: true` em `worker/affiliates.js`. Os 29 programas não liberados ou bloqueados ficam com `enabled: false`.
+- **Hospedagem:** o bloco comercial de hospedagem fica desativado (`HOTEL_BOOKING_ENABLED = false`).
+- **Regra de cobertura:** botões comerciais aparecem apenas quando o programa consta em `travel_meta.verified_programs` e possui link configurado no ambiente. Sem cobertura confirmada, o bloco fica oculto.
+- **Rastreamento e atributos:** todo link comercial usa `rel="sponsored nofollow noopener"` e `sub_id` no padrão `<slug>_<posicao>_<programa>`.
+- **Amazon:** links usam a tag configurada com divulgação explícita (*"Como associado da Amazon, ganho com compras qualificadas"*).
+
+### Consentimento LGPD e Analytics
+- O banner `#lgpd-consent` aguarda `DOMContentLoaded` antes de abrir e salva a escolha em `localStorage["tp-consent"]`.
+- **Antes do aceite ou após recusa:** nenhum script de GA4 (`googletagmanager.com`) ou Travelpayouts Drive (`emrld.ltd`) é carregado, e o evento `affiliate_click` fica bloqueado.
+- **Reabertura de escolha:** o usuário pode alterar a preferência a qualquer momento pelo botão **Gerenciar cookies** no rodapé ou em `/privacidade`.
+- **Content Security Policy (CSP):** o Worker calcula hashes `SHA-256` em tempo de execução para scripts inline e libera apenas os domínios necessários do provedor ativo.
+
+---
+
+## 7. Automação Diária (GitHub Actions)
+
+O workflow [atualizar-blog.yml](.github/workflows/atualizar-blog.yml) usa bloqueio `concurrency: blog-ops` e roda 4 janelas em horário de Brasília (BRT):
+
+| Horário (BRT / UTC) | Modo | Tarefas executadas |
+| :--- | :--- | :--- |
+| **00h** (`0 3 * * *`) | `full` | Acorda API, gera posts sequenciais, publica agendados, notifica IndexNow e Google Indexing, testa e publica o Worker. |
+| **06h** (`0 9 * * *`) | `audit` | Executa `self-audit --fix` e `relink` em lote seguro. |
+| **12h** (`0 15 * * *`) | `media` | Publica agendados e executa checagem HTTP de mídia e links. |
+| **18h** (`0 21 * * *`) | `diagnostic` | Gera resumo no `$GITHUB_STEP_SUMMARY` e salva backup JSON como artefato. |
+
+### Execução manual via `gh`
+```bash
+# Publica apenas o Cloudflare Worker (sem gerar posts)
+gh workflow run atualizar-blog.yml -f content=false -f mode=worker_only
+
+# Executa geração, publicação e deploy completos
+gh workflow run atualizar-blog.yml -f content=true -f mode=full
+```
+
+---
+
+## 8. CLIs de Nuvem Integradas
+
+```bash
+gh workflow list
+npx wrangler secret list
+render services
+supabase projects list
+```
+
+---
+
+## 9. Segurança (Repositório Público)
+
+- Nunca armazene chaves, tokens, senhas ou strings de conexão em código, README ou histórico Git.
+- Em `ENVIRONMENT=production`, rotas de escrita exigem `ADMIN_KEY` válido comparado com `secrets.compare_digest` (fail-closed).
+- Todo conteúdo gerado por IA passa por escape de HTML e sanitização antes da entrega no navegador.
+- Páginas administrativas (`/painel-interno-9f3k7q2x`) enviam `X-Robots-Tag: noindex, nofollow` e validação de `Origin`/`Referer`.
 
 ---
 
