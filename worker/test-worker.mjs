@@ -729,13 +729,131 @@ async function run() {
 
   // Remove chave primaria KV e simula erro 502 da API -> deve retornar KV-STALE
   for (const k of [...kvMap.keys()]) {
-    if (k.startsWith("kv:v10:")) kvMap.delete(k);
+    if (k.startsWith("kv:v11:")) kvMap.delete(k);
   }
   const origFetchKv = globalThis.fetch;
   globalThis.fetch = async () => jsonResponse({ detail: "Render down" }, 502);
   const kvStale = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
   globalThis.fetch = origFetchKv;
   check("fase4 kv fallback stale 200", kvStale.status === 200 && kvStale.headers.get("X-Cache") === "KV-STALE");
+
+  // ===== BUG GA4 & Consentimento LGPD: CSP regional, Gerenciar cookies e Execução DOM real =====
+  const gaPostRes = await worker.fetch(new Request(SITE + "/post/maceio-nacional/"), {
+    ...affEnv,
+    GA4_MEASUREMENT_ID: "G-TEST123",
+  }, {});
+  const gaPostHtml = await gaPostRes.text();
+  const gaPostCsp = gaPostRes.headers.get("Content-Security-Policy") || "";
+  check("ga4 csp connect-src regional", gaPostCsp.includes("https://*.google-analytics.com") && gaPostCsp.includes("https://*.analytics.google.com") && gaPostCsp.includes("https://www.googletagmanager.com"));
+  check("ga4 gerenciar cookies no rodape e privacidade", gaHtml.includes('data-open-consent="1"') && gaHtml.includes("Gerenciar cookies") && priv.includes('data-open-consent="1"') && priv.includes("Gerenciar cookies"));
+
+  const gaScripts = [...gaPostHtml.matchAll(/<script>(?!.*type="application\/ld\+json")([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+  let gaAllHashed = gaScripts.length >= 2;
+  for (const sc of gaScripts) {
+    const dg = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sc));
+    const tok = `sha256-${btoa(String.fromCharCode(...new Uint8Array(dg)))}`;
+    if (!gaPostCsp.includes(`'${tok}'`)) gaAllHashed = false;
+  }
+  check("ga4 csp dinamico bate em todos scripts inline", gaAllHashed);
+
+  // Simulador mínimo de browser: scripts rodam no <head> (readyState="loading", body ainda nulo) e depois dispara DOMContentLoaded
+  function runConsentSim(initialConsent = null) {
+    const storageMap = new Map();
+    if (initialConsent !== null) storageMap.set("tp-consent", initialConsent);
+    const localStorage = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+    };
+    const appendedScripts = [];
+    const docListeners = new Map();
+    const winListeners = new Map();
+    const banner = { hidden: true };
+    const acceptBtn = { onclick: null, focused: false, focus() { this.focused = true; } };
+    const declineBtn = { onclick: null };
+    const openBtn = { closest: (sel) => (sel === "[data-open-consent]" ? openBtn : null) };
+    const affLink = { dataset: { affProgram: "aviasales", affPos: "como_chegar" }, closest: (sel) => (sel === "[data-aff-program]" ? affLink : null) };
+    const windowObj = {
+      location: { href: SITE + "/post/maceio-nacional/" },
+      addEventListener(ev, fn) { if (!winListeners.has(ev)) winListeners.set(ev, []); winListeners.get(ev).push(fn); },
+      dispatchEvent(ev) { for (const fn of winListeners.get(ev.type || ev) || []) fn(ev); },
+      matchMedia: () => ({ matches: false }),
+    };
+    const documentObj = {
+      readyState: "loading",
+      documentElement: { dataset: {} },
+      head: { appendChild: (s) => appendedScripts.push(s) },
+      createElement: () => ({ dataset: {} }),
+      getElementById: (id) => {
+        if (documentObj.readyState === "loading") return null; // simula <head> antes do <body>
+        if (id === "lgpd-consent") return banner;
+        if (id === "lgpd-accept") return acceptBtn;
+        if (id === "lgpd-decline") return declineBtn;
+        return null;
+      },
+      querySelector: (sel) => (sel === 'script[data-tp-drive="1"]' ? appendedScripts.find((s) => s.dataset?.tpDrive === "1") || null : null),
+      querySelectorAll: () => [],
+      addEventListener(ev, fn) { if (!docListeners.has(ev)) docListeners.set(ev, []); docListeners.get(ev).push(fn); },
+    };
+
+    for (const sc of gaScripts) {
+      new Function("window", "document", "localStorage", "Event", sc)(windowObj, documentObj, localStorage, class MockEv { constructor(t) { this.type = t; } });
+    }
+    return {
+      appendedScripts,
+      banner,
+      acceptBtn,
+      declineBtn,
+      openBtn,
+      affLink,
+      windowObj,
+      storageMap,
+      fireReady() {
+        documentObj.readyState = "interactive";
+        for (const fn of docListeners.get("DOMContentLoaded") || []) fn();
+      },
+      clickDoc(target) {
+        for (const fn of docListeners.get("click") || []) fn({ target, preventDefault() {} });
+      },
+    };
+  }
+
+  // 1) Perfil limpo: antes do aceite banner aparece após DOMContentLoaded, nenhum script carrega e affiliate_click não dispara
+  const simClean = runConsentSim(null);
+  check("ga4 sim limpo nao carrega antes do aceite", simClean.appendedScripts.length === 0);
+  simClean.fireReady();
+  check("ga4 sim limpo abre banner apos DOMContentLoaded", simClean.banner.hidden === false);
+  simClean.clickDoc(simClean.affLink);
+  check("ga4 sim limpo nao dispara affiliate_click sem aceite", !simClean.windowObj.dataLayer);
+
+  // 2) Aceite LGPD carrega GA4 (com send_page_view) e Drive 1 vez, e dispara affiliate_click
+  simClean.acceptBtn.onclick();
+  const gaAdded = simClean.appendedScripts.filter((s) => (s.src || "").includes("googletagmanager.com/gtag/js?id=G-TEST123"));
+  const driveAdded = simClean.appendedScripts.filter((s) => (s.src || "").includes("emrld.ltd/NTc0Nzcw.js?t=574770"));
+  const cfgEntry = (simClean.windowObj.dataLayer || []).find((args) => args[0] === "config");
+  check("ga4 sim aceite carrega gtag e drive uma vez com page_view", simClean.banner.hidden === true && simClean.storageMap.get("tp-consent") === "granted" && gaAdded.length === 1 && driveAdded.length === 1 && cfgEntry && cfgEntry[1] === "G-TEST123" && cfgEntry[2]?.send_page_view === true);
+  simClean.clickDoc(simClean.affLink);
+  const affEv = (simClean.windowObj.dataLayer || []).find((args) => args[0] === "event" && args[1] === "affiliate_click");
+  check("ga4 sim aceite dispara affiliate_click", Boolean(affEv && affEv[2]?.program === "aviasales" && affEv[2]?.post === "maceio-nacional"));
+
+  // Reabrir via Gerenciar cookies e aceitar de novo não duplica scripts
+  simClean.clickDoc(simClean.openBtn);
+  check("ga4 sim gerenciar cookies reabre banner", simClean.banner.hidden === false);
+  simClean.acceptBtn.onclick();
+  check("ga4 sim segundo aceite nao duplica scripts", simClean.appendedScripts.length === 2);
+
+  // 3) Recusa LGPD não carrega nenhum dos dois e permite reabrir depois para aceitar
+  const simDecline = runConsentSim(null);
+  simDecline.fireReady();
+  simDecline.declineBtn.onclick();
+  simDecline.clickDoc(simDecline.affLink);
+  check("ga4 sim recusa bloqueia ga4, drive e affiliate_click", simDecline.banner.hidden === true && simDecline.storageMap.get("tp-consent") === "denied" && simDecline.appendedScripts.length === 0 && !simDecline.windowObj.dataLayer);
+  simDecline.clickDoc(simDecline.openBtn);
+  check("ga4 sim recusa permite reabrir pelo gerenciar cookies", simDecline.banner.hidden === false);
+
+  // 4) Valor antigo/inválido em tp-consent não trava banner para sempre
+  const simLegacy = runConsentSim("legacy_v1");
+  simLegacy.fireReady();
+  check("ga4 sim valor legado reabre banner", simLegacy.banner.hidden === false && simLegacy.appendedScripts.length === 0);
 
   process.exit(failures ? 1 : 0);
 }

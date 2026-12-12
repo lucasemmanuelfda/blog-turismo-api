@@ -122,7 +122,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
     wlOrigin,
     provider === "cf" && cfToken && "https://cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
-    provider === "ga4" && gaId && "https://www.google-analytics.com https://analytics.google.com",
+    provider === "ga4" && gaId && "https://www.google-analytics.com https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://www.googletagmanager.com",
   ]);
   const frameSrc = wlOrigin ? wlOrigin : "'none'";
   return `default-src 'self'; img-src * data:; media-src *; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src ${frameSrc}; form-action 'self'; upgrade-insecure-requests; script-src ${scriptSrc}; connect-src ${connectSrc}`;
@@ -784,6 +784,7 @@ code { white-space:pre-wrap; background:rgba(13,110,135,.1); padding:.15em .4em;
 .back-to-top[hidden] { display:none!important; }
 .consent-bar { position:fixed; bottom:1rem; right:1rem; left:1rem; max-width:520px; margin-inline:auto; z-index:1060; background:var(--bs-card-bg); color:var(--bs-body-color); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1rem 1.15rem; box-shadow:var(--shadow-hover); }
 .consent-bar[hidden] { display:none!important; }
+.btn-link-footer { background:none; border:0; padding:0; font:inherit; cursor:pointer; min-height:44px; display:inline-flex; align-items:center; }
 hr { border:0; border-top:1px solid var(--bs-card-border-color); margin:2rem 0; opacity:0.6; }
 @media print {
   .navbar, footer, .btn, .progress, .toc, .visually-hidden-focusable, .consent-bar, .back-to-top { display:none !important; }
@@ -808,7 +809,7 @@ ${t.consentBar || ""}
 <footer class="footer text-center text-body-secondary small py-4 px-3" data-tp-skip="1">
   <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
     <div><a class="link-body-emphasis fw-bold" href="/">Blog Turismo</a> · Conteúdo informativo atualizado todos os dias</div>
-    <div class="d-flex flex-wrap gap-3"><a class="link-secondary" href="/">Roteiros</a><a class="link-secondary" href="/categorias">Categorias</a><a class="link-secondary" href="/buscar">Buscar</a><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/transparencia">Transparência</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a></div>
+    <div class="d-flex flex-wrap align-items-center justify-content-center gap-3"><a class="link-secondary" href="/">Roteiros</a><a class="link-secondary" href="/categorias">Categorias</a><a class="link-secondary" href="/buscar">Buscar</a><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/transparencia">Transparência</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a>${t.admin ? "" : `<button type="button" class="btn-link-footer link-secondary" data-open-consent="1">Gerenciar cookies</button>`}</div>
   </div>
 </footer>
 </body>
@@ -842,20 +843,22 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 </div>`;
 
   const gaLoader = gaEnabled
-    ? `var gid=${JSON.stringify(gaId)};function loadGa(){if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
-    : `function loadGa(){}`;
+    ? `var gid=${JSON.stringify(gaId)};function loadGa(){try{window["ga-disable-"+gid]=false}catch(e){}if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true,send_page_view:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
+    : `var gid="";function loadGa(){}`;
 
-  const consentInit = `var ck="tp-consent";${gaLoader}try{var st=localStorage.getItem(ck);if(st==="granted"){loadGa()}else if(!st){var b=document.getElementById("lgpd-consent");if(b){b.hidden=false;var a=document.getElementById("lgpd-accept"),d=document.getElementById("lgpd-decline");if(a)a.onclick=function(){try{localStorage.setItem(ck,"granted")}catch(e){}b.hidden=true;loadGa();try{window.dispatchEvent(new Event("tp:consent-granted"))}catch(e){}};if(d)d.onclick=function(){try{localStorage.setItem(ck,"denied")}catch(e){}b.hidden=true}}}}catch(e){}`;
+  const readyHelper = `function ready(fn){if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",fn,{once:true})}else{fn()}}`;
+
+  const consentInit = `var ck="tp-consent";${gaLoader}function getConsent(){try{return localStorage.getItem(ck)}catch(e){return null}}function showConsent(){var b=document.getElementById("lgpd-consent");if(b){b.hidden=false;var a=document.getElementById("lgpd-accept");if(a&&a.focus)a.focus()}}var st0=getConsent();if(st0==="granted"){loadGa()}ready(function(){var b=document.getElementById("lgpd-consent"),a=document.getElementById("lgpd-accept"),d=document.getElementById("lgpd-decline");if(a)a.onclick=function(){try{localStorage.setItem(ck,"granted")}catch(e){}if(b)b.hidden=true;loadGa();try{window.dispatchEvent(new Event("tp:consent-granted"))}catch(e){}};if(d)d.onclick=function(){try{localStorage.setItem(ck,"denied")}catch(e){}if(gid){try{window["ga-disable-"+gid]=true}catch(e){}}if(b)b.hidden=true};var st=getConsent();if(st!=="granted"&&st!=="denied"&&b){b.hidden=false}document.addEventListener("click",function(e){var t=e.target&&e.target.closest?e.target.closest("[data-open-consent]"):null;if(t){e.preventDefault();showConsent()}})});`;
 
   const wlInit = wlActive
-    ? `function mountWl(el){if(!el||el.dataset.wlLoaded)return;var src=el.dataset.wlSrc;if(!src)return;el.dataset.wlLoaded="1";var fr=document.createElement("iframe");fr.src=src;fr.loading="lazy";fr.width="100%";fr.height="280";fr.style.cssText="border:0;border-radius:12px;margin-top:8px";fr.title="Buscador de viagens";el.appendChild(fr)}var wls=document.querySelectorAll("[data-wl-src]");if(wls.length){if("IntersectionObserver" in window){var io=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){mountWl(en.target);io.unobserve(en.target)}})},{rootMargin:"200px"});wls.forEach(function(el){io.observe(el)})}else{wls.forEach(mountWl)}}`
+    ? `ready(function(){function mountWl(el){if(!el||el.dataset.wlLoaded)return;var src=el.dataset.wlSrc;if(!src)return;el.dataset.wlLoaded="1";var fr=document.createElement("iframe");fr.src=src;fr.loading="lazy";fr.width="100%";fr.height="280";fr.style.cssText="border:0;border-radius:12px;margin-top:8px";fr.title="Buscador de viagens";el.appendChild(fr)}var wls=document.querySelectorAll("[data-wl-src]");if(wls.length){if("IntersectionObserver" in window){var io=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){mountWl(en.target);io.unobserve(en.target)}})},{rootMargin:"200px"});wls.forEach(function(el){io.observe(el)})}else{wls.forEach(mountWl)}}});`
     : "";
 
-  const uxInit = `var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}`;
+  const uxInit = `ready(function(){var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}});`;
 
-  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});if(typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug});if(f.matches("[data-track-newsletter]"))emit("newsletter_signup",{post:pSlug})});`;
+  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug});if(f.matches("[data-track-newsletter]"))emit("newsletter_signup",{post:pSlug})});`;
 
-  const runtimeScript = `(function(){${trackInit}${consentInit}${wlInit}${uxInit}})();`;
+  const runtimeScript = `(function(){${readyHelper}${trackInit}${consentInit}${wlInit}${uxInit}})();`;
   return { headTags, bodyHtml, runtimeScript };
 }
 
@@ -1333,6 +1336,7 @@ function privacidadePage(origin, env = {}) {
 <p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
 <h2>Análises e consentimento (LGPD)</h2>
 <p>Por padrão, podemos usar estatísticas agregadas e sem cookies (Cloudflare Web Analytics ou Plausible). Tanto o script da Travelpayouts quanto análises opcionais com cookies (como GA4) aguardam o aceite explícito no aviso de privacidade antes do carregamento.</p>
+<p><button type="button" class="btn btn-sm btn-outline-primary" data-open-consent="1">Gerenciar cookies</button></p>
 <h2>Links de afiliado</h2>
 <p>Alguns links levam a lojas e serviços parceiros (como Amazon e parceiros Travelpayouts). Ao comprar ou reservar por eles, o blog pode receber uma comissão <strong>sem nenhum custo adicional para você</strong>. Como associado da Amazon, ganho com compras qualificadas.</p>
 <h2>Seus direitos (LGPD)</h2>
@@ -2437,7 +2441,7 @@ export default {
     const method = (request.method || "GET").toUpperCase();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v10";
+    const CACHE_VERSION = "v11";
     const isAdmin = path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + "/");
     const hasNoCacheParam = url.pathname === "/buscar" || url.searchParams.has("nl");
     const isCacheable = method === "GET" && !isAdmin && !path.startsWith("/admin") && !hasNoCacheParam;
