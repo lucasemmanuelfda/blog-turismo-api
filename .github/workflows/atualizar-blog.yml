@@ -310,21 +310,4 @@ jobs:
           wranglerVersion: "4.177.0"
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          secrets: |
-            TRAVELPAYOUTS_MARKER
-            INDEXNOW_KEY
-            TP_LINK_AVIASALES
-            TP_LINK_KLOOK
-            TP_LINK_AIRALO
-            TP_LINK_YESIM
-            TP_LINK_COMPENSAIR
-            GA4_MEASUREMENT_ID
-        env:
-          TRAVELPAYOUTS_MARKER: ${{ secrets.TRAVELPAYOUTS_MARKER }}
-          INDEXNOW_KEY: ${{ secrets.INDEXNOW_KEY }}
-          TP_LINK_AVIASALES: ${{ secrets.TP_LINK_AVIASALES }}
-          TP_LINK_KLOOK: ${{ secrets.TP_LINK_KLOOK }}
-          TP_LINK_AIRALO: ${{ secrets.TP_LINK_AIRALO }}
-          TP_LINK_YESIM: ${{ secrets.TP_LINK_YESIM }}
-          TP_LINK_COMPENSAIR: ${{ secrets.TP_LINK_COMPENSAIR }}
-          GA4_MEASUREMENT_ID: ${{ secrets.GA4_MEASUREMENT_ID }}
+          command: deploy
