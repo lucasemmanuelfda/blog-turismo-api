@@ -428,6 +428,13 @@ async function run() {
   const adminRemoved404 = await worker.fetch(new Request(SITE + "/painel-interno-9f3k7q2x"), {}, {});
   check("admin removido 404", adminRemoved404.status === 404);
 
+  // Falha da API na home deve retornar 503 (para acionar KV-STALE) e nao cachear pagina vazia
+  const prevFetchHomeErr = globalThis.fetch;
+  globalThis.fetch = async () => new Response("error", { status: 500 });
+  const homeErrRes = await worker.fetch(new Request(SITE + "/"), {}, {});
+  globalThis.fetch = prevFetchHomeErr;
+  check("home erro api retorna 503 sem cache vazio", homeErrRes.status === 503);
+
   // Teste de resiliência de borda: Fallback stale-while-revalidate no cold start do Render
   const cacheStore = new Map();
   const mockCache = {

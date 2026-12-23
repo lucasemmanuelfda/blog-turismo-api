@@ -1173,15 +1173,20 @@ const HOME_PAGE_SIZE = 5;
 
 async function home(request, origin, pageNum = 1, env = {}) {
   const p = Math.max(1, pageNum | 0);
-  const posts = (async () => {
-    try {
-      return await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
-    } catch (e) {
-      // Fallback: ainda renderiza a página mas com aviso
-      return [];
-    }
-  })();
-  const all = await posts;
+  let all = [];
+  let apiFailed = false;
+  try {
+    all = await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
+  } catch (e) {
+    apiFailed = true;
+    all = [];
+  }
+  if (apiFailed) {
+    return new Response("Serviço temporariamente indisponível", {
+      status: 503,
+      headers: secured({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }),
+    });
+  }
   const list = all.slice(0, HOME_PAGE_SIZE);
   // Contagem exata só quando o fetch não satura (limit 50); se saturar, mostra a
   // página sem número, pois o total é desconhecido. ponytail: single-request pagination.
