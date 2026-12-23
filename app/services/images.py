@@ -26,11 +26,19 @@ BAD_TERMS = {
     "conferencia", "conferência", "evento", "governo", "ciencia", "ciência",
     "animal", "palestra", "entrada de", "placa", "portrait", "retrato",
     "selo", "prefeitura", "camara", "câmara",
+    "pmm", "payload", "module", "spacecraft", "tanager", "bird", "ave ",
+    "passaro", "pássaro", "insect", "inseto", "herbarium", "fossil", "fóssil",
 }
 
 
-def _is_valid_travel_photo(title: str, mime: str, thumb_url: str) -> bool:
-    """Valida se o arquivo é uma foto real em formato JPEG e não mapa/gráfico/vetor/TIFF."""
+def _is_valid_travel_photo(
+    title: str,
+    mime: str,
+    thumb_url: str,
+    width: int | None = None,
+    height: int | None = None,
+) -> bool:
+    """Valida se o arquivo é uma foto real JPEG em paisagem (>= 800px) e não mapa/gráfico/vetor/TIFF."""
     mime_lower = (mime or "").lower()
     thumb_lower = (thumb_url or "").lower()
     title_lower = (title or "").lower()
@@ -46,6 +54,11 @@ def _is_valid_travel_photo(title: str, mime: str, thumb_url: str) -> bool:
     is_jpeg = ".jpg" in thumb_lower or ".jpeg" in thumb_lower
     if not is_jpeg:
         return False
+
+    # Exige orientação paisagem e resolução mínima quando a API informa dimensões
+    if width is not None and height is not None:
+        if width < 800 or height <= 0 or (width / height) < 1.15:
+            return False
 
     return not any(term in title_lower for term in BAD_TERMS)
 
@@ -93,7 +106,7 @@ def _wikimedia_search(keyword: str, n: int) -> list[str]:
             "gsrnamespace": "6",
             "gsrlimit": str(max(n * 5, 15)),
             "prop": "imageinfo",
-            "iiprop": "url|mime",
+            "iiprop": "url|mime|size",
             "iiurlwidth": str(WIDTH),
         }
     )
@@ -127,7 +140,9 @@ def _wikimedia_search(keyword: str, n: int) -> list[str]:
         thumb = info.get("thumburl") or ""
         mime = info.get("mime", "")
         title = page.get("title", "")
-        if thumb and _is_valid_travel_photo(title, mime, thumb):
+        width = info.get("width")
+        height = info.get("height")
+        if thumb and _is_valid_travel_photo(title, mime, thumb, width=width, height=height):
             clean_thumb = thumb.split("&", 1)[0]
             if clean_thumb not in out and is_image_url_live(clean_thumb):
                 out.append(clean_thumb)

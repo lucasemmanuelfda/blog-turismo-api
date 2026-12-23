@@ -19,6 +19,13 @@ def test_is_valid_travel_photo():
     assert images._is_valid_travel_photo("Cachoeira Boca da Onça", "image/jpeg", "https://commons.wikimedia.org/thumb/cachoeira.jpg")
 
 
+    assert not images._is_valid_travel_photo("File:Ubatuba.jpg", "image/jpeg", "https://x/Ubatuba.jpg", width=600, height=400)
+    assert not images._is_valid_travel_photo("File:Ubatuba.jpg", "image/jpeg", "https://x/Ubatuba.jpg", width=800, height=1200)
+    assert not images._is_valid_travel_photo("File:Amazonia_1_PMM_with_Payload_Module.jpg", "image/jpeg", "https://x/sat.jpg", width=1600, height=900)
+    assert not images._is_valid_travel_photo("File:Green-headed_Tanager_Ubatuba.jpg", "image/jpeg", "https://x/bird.jpg", width=1600, height=900)
+    assert images._is_valid_travel_photo("File:Praia_Ubatuba.jpg", "image/jpeg", "https://x/Praia_Ubatuba.jpg", width=1600, height=900)
+
+
 def test_is_image_url_live_success():
     images.is_image_url_live.cache_clear()
     mock_resp = MagicMock()
