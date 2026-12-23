@@ -1,4 +1,4 @@
-﻿name: Atualizar blog (gera, publica, audita e deploy)
+name: Atualizar blog (gera, publica, audita e deploy)
 
 on:
   schedule:
@@ -305,7 +305,7 @@ jobs:
 
       - name: Deploy no Cloudflare Workers
         if: ${{ steps.win.outputs.task == 'full' || steps.win.outputs.task == 'worker_only' }}
-        uses: cloudflare/wrangler-action@9acf94ace14e7dc412b076f2c5c20b8ce93c79cd # v3
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
         with:
           wranglerVersion: "4.177.0"
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
