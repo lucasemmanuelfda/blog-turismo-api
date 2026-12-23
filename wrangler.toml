@@ -8,3 +8,9 @@ crons = ["*/10 * * * *"]
 [[kv_namespaces]]
 binding = "BLOG_CACHE"
 id = "45f98f40782e49179a71f3991054ce9d"
+
+[placement]
+mode = "smart"
+
+[observability]
+enabled = true
