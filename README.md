@@ -143,7 +143,7 @@ supabase projects list
 - Nunca armazene chaves, tokens, senhas ou strings de conexão em código, README ou histórico Git.
 - Em `ENVIRONMENT=production`, rotas de escrita exigem `ADMIN_KEY` válido comparado com `secrets.compare_digest` (fail-closed).
 - Todo conteúdo gerado por IA passa por escape de HTML e sanitização antes da entrega no navegador.
-- Páginas administrativas (`/painel-interno-9f3k7q2x`) enviam `X-Robots-Tag: noindex, nofollow` e validação de `Origin`/`Referer`.
+- Gerenciamento e publicação ocorrem exclusivamente via GitHub Actions / CLI autenticados com `ADMIN_KEY` (`Authorization: Bearer`).
 
 ---
 

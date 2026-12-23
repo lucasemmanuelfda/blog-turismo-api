@@ -1,6 +1,6 @@
 // Harness de teste local do Worker (Node >= 24). Sem dependências.
 // Roda com: node worker/test-worker.mjs  (na raiz do repo)
-import worker, { ADMIN_ROOT, TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
+import worker, { TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
 import { AFFILIATE_PROGRAMS, HOTEL_BOOKING_ENABLED, VALID_IATA_CODES, buildAffiliateUrl } from "./affiliates.js";
 
 const SITE = "https://exemplo.workers.dev";
@@ -422,90 +422,11 @@ async function run() {
   const oldAdmin = await worker.fetch(new Request(SITE + "/admin"), {}, {});
   check("admin antigo 404", oldAdmin.status === 404);
 
-  const adminNoCookie = await worker.fetch(new Request(SITE + ADMIN_ROOT), {}, {});
-  const adminPage = await adminNoCookie.text();
-  check("admin login sem sessao", adminPage.includes(`action="${ADMIN_ROOT}/login"`));
-  check("admin noindex", adminPage.includes('content="noindex, nofollow"'));
-  check("admin login campo usuario", adminPage.includes('name="username"'));
-  check("admin sem drive", !adminPage.includes("emrld.ltd"));
-  check("admin sem widget", !adminPage.includes("tpemd.com"));
-  check("admin sem tema", !adminPage.includes('id="tema"'));
-  check("admin x-robots-tag", (adminNoCookie.headers.get("X-Robots-Tag") || "").includes("noindex"));
-
-  const loginRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT + "/login", {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded" },
-      body: "password=teste123",
-    }),
-    {},
-    {}
-  );
-  check("admin login 302", loginRes.status === 302);
-  check("admin login envia usuario", lastLoginBody && lastLoginBody.username === "admin");
-  const setCookie = loginRes.headers.get("Set-Cookie") || "";
-  check("admin cookie sessao", setCookie.includes("admin_token=") && setCookie.includes("HttpOnly"));
-
-  const dashRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT, { headers: { Cookie: "admin_token=9999999999.abc" } }),
-    {},
-    {}
-  );
-  const dash = await dashRes.text();
-  check("admin dashboard gerar", dash.includes("Gerar artigo"));
-  check("admin dashboard status", dash.includes("Rascunhos") && dash.includes("Agendados") && dash.includes("Publicados"));
-  check("admin mostra post", dash.includes("Roteiro de 3 Dias em Gramado"));
-  check("admin dashboard trocar senha", dash.includes("Trocar senha") && dash.includes(`action="${ADMIN_ROOT}/senha"`));
-
-  const pubRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT + "/publish", {
-      method: "POST",
-      headers: { Cookie: "admin_token=9999999999.abc", "content-type": "application/x-www-form-urlencoded" },
-      body: "id=1",
-    }),
-    {},
-    {}
-  );
-  check("admin publicar 302", pubRes.status === 302);
-  check("admin publicar usa token", lastAdminAuth === "Bearer 9999999999.abc");
-
-  const senhaRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT + "/senha", {
-      method: "POST",
-      headers: { Cookie: "admin_token=9999999999.abc", "content-type": "application/x-www-form-urlencoded" },
-      body: "current_password=atual&new_password=novasenha&confirm_password=novasenha",
-    }),
-    {},
-    {}
-  );
-  check("admin trocar senha 302", senhaRes.status === 302);
-  check("admin trocar senha usa token", lastAdminAuth === "Bearer 9999999999.abc");
-  check("admin trocar senha mensagem", (senhaRes.headers.get("Location") || "").includes("msg="));
-
-  const senhaErroRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT + "/senha", {
-      method: "POST",
-      headers: { Cookie: "admin_token=9999999999.abc", "content-type": "application/x-www-form-urlencoded" },
-      body: "current_password=atual&new_password=novasenha&confirm_password=diferente",
-    }),
-    {},
-    {}
-  );
-  check("admin trocar senha confere confirmacao", (senhaErroRes.headers.get("Location") || "").includes("erro="));
-
-  const logoutRes = await worker.fetch(new Request(SITE + ADMIN_ROOT + "/logout", { method: "POST" }), {}, {});
-  check("admin logout 302", logoutRes.status === 302);
-
-  const csrfRes = await worker.fetch(
-    new Request(SITE + ADMIN_ROOT + "/publish", {
-      method: "POST",
-      headers: { Origin: "https://atacante.example", Cookie: "admin_token=9999999999.abc" },
-      body: "id=1",
-    }),
-    {},
-    {}
-  );
-  check("admin bloqueia cross-origin 403", csrfRes.status === 403);
+  // Painel admin removido: rotas comuns e rota antiga retornam 404
+  const adminOld404 = await worker.fetch(new Request(SITE + "/admin"), {}, {});
+  check("admin antigo 404", adminOld404.status === 404);
+  const adminRemoved404 = await worker.fetch(new Request(SITE + "/painel-interno-9f3k7q2x"), {}, {});
+  check("admin removido 404", adminRemoved404.status === 404);
 
   // Teste de resiliência de borda: Fallback stale-while-revalidate no cold start do Render
   const cacheStore = new Map();

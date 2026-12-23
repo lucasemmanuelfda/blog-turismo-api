@@ -210,15 +210,6 @@ def test_self_audit_endpoint_fixes_post():
         assert "# Roteiro de Praias em Maceió" not in updated.content
 
 
-def test_seed_admin_password_skipped_in_production():
-    from app.routers import auth as auth_mod
-
-    with patch.object(auth_mod, "get_settings", return_value=SimpleNamespace(environment="production")):
-        auth_mod.seed_admin_password()
-    with SessionLocal() as db:
-        assert db.get(models.AppSetting, auth_mod.ADMIN_PASSWORD_KEY) is None
-
-
 def test_classify_category_name():
     assert classify_category_name("Melhores praias de Ubatuba", ["litoral"]) == "Praias"
     assert classify_category_name("Trilhas na Chapada dos Veadeiros", []) == "Ecoturismo"

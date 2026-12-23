@@ -13,13 +13,6 @@ class Settings(BaseSettings):
     environment: str = "development"
 
     admin_key: str = ""
-    # Nome de usuário do painel (rota obscura no worker, ver worker/worker.js).
-    admin_username: str = "admin"
-    # Hash bcrypt da senha do painel admin, usado só como fallback quando ainda
-    # não há senha salva no banco; se vazio, aceita o próprio ADMIN_KEY (legado).
-    admin_password_hash: str = ""
-    # Duração da sessão do painel admin (em horas); o token expirado exige novo login
-    admin_session_hours: int = 24
 
     # Origins (separadas por vírgula) autorizadas no CORS.
     # O frontend (workers.dev/Pages/Netlify) além do dev local.
@@ -53,7 +46,7 @@ class Settings(BaseSettings):
     cf_ai_model: str = "@cf/meta/llama-3.1-8b-instruct"
 
     publish_interval_minutes: int = 10
-    max_posts_per_day: int = 2
+    max_posts_per_day: int = 4
 
     # Segundo cérebro: arquivo que acumula fatos de cada destino/tema
     memory_file: str = "blog-memory.json"
@@ -68,9 +61,6 @@ class Settings(BaseSettings):
     # Valida as imagens antes de salvar (troca por fallback se não houver foto)
     validate_images: bool = True
 
-    # Instagram Graph API (opcional; se vazio, publicação no IG é ignorada)
-    ig_user_id: str = ""
-    ig_access_token: str = ""
     site_url: str = "https://blog-turismo-api.lucasemmanuel2005.workers.dev"
 
 

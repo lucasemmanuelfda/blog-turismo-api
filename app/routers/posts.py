@@ -2,20 +2,17 @@ import re
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import crud, models, schemas
 from app.config import get_settings
 from app.database import get_db
-from app.routers.deps import require_admin
+from app.routers.deps import is_admin, require_admin, security
 from app.services.ai import ai_service
 from app.services.images import add_attribution, image_urls, insert_images
-from app.services.instagram import generate_ig_caption, publish_to_instagram
-from app.services.validator import run_self_audit
-from app.timeutil import utcnow
-
-import httpx
+from app.services.validator import _parse_tags, run_self_audit
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +22,7 @@ router = APIRouter(prefix="/posts", tags=["posts"])
 def _image_keyword(post: models.Post) -> str:
     """Descobre o destino para busca de imagens priorizando tags e título."""
     from app.services.images import _extract_clean_keyword
-    return _extract_clean_keyword(post.title or "", post.tags or [])
+    return _extract_clean_keyword(post.title or "", _parse_tags(post.tags))
 
 
 @router.get("", response_model=list[schemas.PostRead])
@@ -38,7 +35,15 @@ def list_posts(
     limit: int = Query(default=20, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
 ):
+    if not is_admin(credentials):
+        if status_f is not None and status_f != "published":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Autenticação necessária para listar posts não publicados",
+            )
+        status_f = "published"
     return crud.list_posts(
         db, status=status_f, category=category, tag=tag, q=q, compact=compact, limit=limit, offset=offset
     )
@@ -52,67 +57,6 @@ def publish_due(
     """Publica todos os posts agendados cuja data já expirou."""
     count = crud.publish_due_posts(db)
     return {"published": count}
-
-
-def _publish_post_to_ig(post: models.Post, db: Session) -> dict:
-    caption = generate_ig_caption(post)
-    try:
-        ig_id = publish_to_instagram(post.cover_image, caption)
-    except (RuntimeError, ValueError, httpx.HTTPError) as exc:
-        raise HTTPException(status_code=502, detail=f"Falha ao publicar no Instagram: {exc}") from exc
-
-    post.ig_post_id = ig_id
-    post.ig_published_at = utcnow()
-    db.commit()
-    return {"status": "published", "post_id": post.id, "ig_post_id": ig_id}
-
-
-@router.post("/publish-instagram", response_model=dict)
-def publish_instagram(
-    db: Session = Depends(get_db),
-    _: None = Depends(require_admin),
-):
-    """Publica no Instagram o post publicado mais recente ainda não enviado."""
-    settings = get_settings()
-    if not settings.ig_user_id or not settings.ig_access_token:
-        return {"status": "skipped", "reason": "instagram_not_configured"}
-
-    post = (
-        db.query(models.Post)
-        .filter(
-            models.Post.status == "published",
-            models.Post.ig_post_id.is_(None),
-            models.Post.cover_image.like("https://%"),
-        )
-        .order_by(models.Post.published_at.desc())
-        .first()
-    )
-    if not post or not post.cover_image:
-        return {"status": "skipped", "reason": "no_eligible_post"}
-
-    return _publish_post_to_ig(post, db)
-
-
-@router.post("/{post_id}/publish-instagram", response_model=dict)
-def publish_post_instagram(
-    post_id: int,
-    db: Session = Depends(get_db),
-    _: None = Depends(require_admin),
-):
-    """Publica no Instagram um post publicado específico."""
-    post = crud.get_post(db, post_id)
-    if not post:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post não encontrado")
-    if post.status != "published" or not post.cover_image or not post.cover_image.startswith("https://"):
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Post precisa estar publicado e ter cover_image HTTPS",
-        )
-    settings = get_settings()
-    if not settings.ig_user_id or not settings.ig_access_token:
-        return {"status": "skipped", "reason": "instagram_not_configured"}
-
-    return _publish_post_to_ig(post, db)
 
 
 @router.post("/relink", response_model=dict)
@@ -152,13 +96,18 @@ def self_audit_posts(
 
 
 @router.get("/{slug_or_id}", response_model=schemas.PostRead)
-def get_post(slug_or_id: str, response: Response, db: Session = Depends(get_db)):
+def get_post(
+    slug_or_id: str,
+    response: Response,
+    db: Session = Depends(get_db),
+    credentials: HTTPAuthorizationCredentials | None = Depends(security),
+):
     is_redirect = False
     if slug_or_id.isdigit():
         post = crud.get_post(db, int(slug_or_id))
     else:
         post, is_redirect = crud.get_post_by_slug_or_redirect(db, slug_or_id)
-    if not post:
+    if not post or (post.status != "published" and not is_admin(credentials)):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post não encontrado")
     if is_redirect:
         response.headers["X-Canonical-Slug"] = post.slug
@@ -219,7 +168,7 @@ def refresh_all_images(
     for post in posts:
         try:
             topic = _image_keyword(post)
-            urls = image_urls(topic, tags=post.tags or [])
+            urls = image_urls(topic, tags=_parse_tags(post.tags))
             if urls:
                 content = re.sub(r"!\[[^\]]*\]\((?:https?:\/\/[^)\s]+)\)", "", post.content or "")
                 content = "\n".join(line for line in content.split("\n") if line.strip())
@@ -248,7 +197,7 @@ def refresh_images(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post não encontrado")
 
     topic = keyword or _image_keyword(post)
-    urls = image_urls(topic, tags=post.tags or [])
+    urls = image_urls(topic, tags=_parse_tags(post.tags))
     content = re.sub(r"!\[[^\]]*\]\((?:https?:\/\/[^)\s]+)\)", "", post.content or "")
     content = "\n".join(line for line in content.split("\n") if line.strip())
     content, _ = insert_images(content, urls)

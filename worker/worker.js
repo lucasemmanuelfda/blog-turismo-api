@@ -1,4 +1,4 @@
-/**
+﻿/**
  * Cloudflare Worker — Site do Blog Turismo (Server-Side Rendering)
  *
  * Serve o blog com HTML indexável por crawlers (Google, Bing) e por agentes
@@ -6,9 +6,8 @@
  * JavaScript para ler o conteúdo.
  * Layout (CSS próprio inline, sem CDN): navbar, cards, dark mode por preferência do sistema.
  *
- * Painel admin em /painel-interno-9f3k7q2x (rota não divulgada; /admin e afins
- * respondem 404): login com a senha ADMIN_KEY (trocada por token curto na API),
- * gerar artigos, publicar, regenerar kit/imagens e excluir.
+ * Painel administrativo removido: o gerenciamento e a publicação ocorrem
+ * exclusivamente via GitHub Actions / CLI usando ADMIN_KEY.
  *
  * Deploy: `wrangler deploy` (ou via GitHub Actions em .github/workflows/atualizar-blog.yml).
  */
@@ -22,12 +21,6 @@ import {
 } from "./affiliates.js";
 
 const API_BASE_URL = "https://blog-turismo-api.onrender.com";
-
-// Sessão do painel admin: nome do cookie + prefixo de rota das ações.
-// Rota intencionalmente obscura — o painel não é linkado no site público e as
-// rotas comuns (/admin, /painel, /dashboard) respondem 404.
-const ADMIN_COOKIE = "admin_token";
-export const ADMIN_ROOT = "/painel-interno-9f3k7q2x";
 
 const SITE_NAME = "Blog Turismo";
 const DEFAULT_TITLE = "Blog Turismo — Roteiros, Dicas e Guias de Destinos";
@@ -451,21 +444,10 @@ function publicNav() {
 </nav>`;
 }
 
-function adminNav() {
-  return `<nav class="navbar navbar-dark blognav sticky-top py-3" aria-label="Navegação do painel">
-  <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
-    <a class="navbar-brand fw-bold" href="${ADMIN_ROOT}">Blog Turismo <span class="badge text-bg-warning align-middle">admin</span></a>
-    <form class="d-flex mb-0" method="post" action="${ADMIN_ROOT}/logout">
-      <button class="btn btn-sm btn-outline-light" type="submit" aria-label="Sair do painel administrativo">Sair</button>
-    </form>
-  </div>
-</nav>`;
-}
-
 function page(t) {
   const ogImage = t.image || (t.post && t.post.cover_image ? thumb(cleanImageUrl(t.post.cover_image)) : "");
   const preload = ogImage ? `<link rel="preload" as="image" fetchpriority="high" href="${esc(ogImage)}">` : "";
-  const canonical = t.canonical || (t.admin ? t.origin + ADMIN_ROOT : t.origin + "/");
+  const canonical = t.canonical || (t.origin + "/");
   const robots = t.robots || "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1";
   const gscToken = String(t.gscToken !== undefined ? t.gscToken : GOOGLE_SITE_VERIFICATION).trim();
   const gscMeta = gscToken
@@ -474,7 +456,7 @@ function page(t) {
   const articleMeta = (t.type === "article" && t.post)
     ? `${t.post.published_at ? `\n<meta property="article:published_time" content="${esc(t.post.published_at)}">` : ""}${(t.post.updated_at || t.post.published_at) ? `\n<meta property="article:modified_time" content="${esc(t.post.updated_at || t.post.published_at)}">` : ""}`
     : "";
-  const nav = t.admin ? adminNav() : publicNav();
+  const nav = publicNav();
   return `<!doctype html>
 <html lang="pt-BR">
 <head>
@@ -804,12 +786,12 @@ ${nav}
 <main id="principal" class="container py-4 flex-grow-1">
 ${t.body}
 </main>
-${t.admin ? "" : `<button id="back-to-top" type="button" class="btn btn-sm btn-primary back-to-top" aria-label="Voltar ao topo" hidden>↑ Topo</button>`}
+<button id="back-to-top" type="button" class="btn btn-sm btn-primary back-to-top" aria-label="Voltar ao topo" hidden>↑ Topo</button>
 ${t.consentBar || ""}
 <footer class="footer text-center text-body-secondary small py-4 px-3" data-tp-skip="1">
   <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
     <div><a class="link-body-emphasis fw-bold" href="/">Blog Turismo</a> · Conteúdo informativo atualizado todos os dias</div>
-    <div class="d-flex flex-wrap align-items-center justify-content-center gap-3"><a class="link-secondary" href="/">Roteiros</a><a class="link-secondary" href="/categorias">Categorias</a><a class="link-secondary" href="/buscar">Buscar</a><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/transparencia">Transparência</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a>${t.admin ? "" : `<button type="button" class="btn-link-footer link-secondary" data-open-consent="1">Gerenciar cookies</button>`}</div>
+    <div class="d-flex flex-wrap align-items-center justify-content-center gap-3"><a class="link-secondary" href="/">Roteiros</a><a class="link-secondary" href="/categorias">Categorias</a><a class="link-secondary" href="/buscar">Buscar</a><a class="link-secondary" href="/sobre">Sobre</a><a class="link-secondary" href="/transparencia">Transparência</a><a class="link-secondary" href="/privacidade">Privacidade</a><a class="link-secondary" href="/feed.xml">RSS</a><button type="button" class="btn-link-footer link-secondary" data-open-consent="1">Gerenciar cookies</button></div>
   </div>
 </footer>
 </body>
@@ -863,9 +845,9 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 }
 
 async function renderHtmlResponse(t, env = {}, extraHeaders = {}, status = 200) {
-  const driveInline = t.admin ? "" : getDriveInline(env);
-  const themeInline = t.admin ? "" : THEME_INLINE;
-  const analytics = t.admin ? { headTags: "", bodyHtml: "", runtimeScript: "" } : buildAnalyticsConfig(env, t.post?.slug || "");
+  const driveInline = getDriveInline(env);
+  const themeInline = THEME_INLINE;
+  const analytics = buildAnalyticsConfig(env, t.post?.slug || "");
   const inlineScripts = [driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
   const gscToken = env?.GOOGLE_SITE_VERIFICATION !== undefined
     ? String(env.GOOGLE_SITE_VERIFICATION).trim()
@@ -917,7 +899,7 @@ function blogJsonLd(origin = SITE_ORIGIN) {
         "isPartOf": { "@id": `${origin}/#website` }
       }
     ]
-  });
+  }).replace(/</g, "\\u003c");
 }
 
 function extractFaqJsonLd(content) {
@@ -1028,7 +1010,7 @@ function postJsonLd(a, origin = SITE_ORIGIN) {
   return JSON.stringify({
     "@context": "https://schema.org",
     "@graph": graph,
-  });
+  }).replace(/</g, "\\u003c");
 }
 
 // ---------- Acesso à API ----------
@@ -1117,59 +1099,6 @@ async function apiCall(path, { method = "GET", token, body } = {}) {
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
-}
-
-// ---------- Sessão admin (cookie HttpOnly à prova das rotas /admin) ----------
-
-function readCookie(request, name) {
-  const header = request.headers && typeof request.headers.get === "function"
-    ? request.headers.get("Cookie")
-    : "";
-  for (const part of String(header || "").split(";")) {
-    const i = part.indexOf("=");
-    if (i === -1) continue;
-    if (part.slice(0, i).trim() === name) {
-      const value = part.slice(i + 1).trim();
-      try {
-        return decodeURIComponent(value);
-      } catch {
-        return value;
-      }
-    }
-  }
-  return null;
-}
-
-function tokenExpired(token) {
-  const i = token.indexOf(".");
-  if (i <= 0) return true;
-  const exp = Number(token.slice(0, i));
-  return !Number.isFinite(exp) || exp * 1000 < Date.now();
-}
-
-function adminRedirect(location, setCookie) {
-  const headers = { Location: location };
-  if (setCookie) headers["Set-Cookie"] = setCookie;
-  return new Response(null, { status: 302, headers });
-}
-
-function adminSessionCookie(token, maxAge) {
-  return `admin_token=${encodeURIComponent(token)}; Path=${ADMIN_ROOT}; HttpOnly; SameSite=Lax; Secure; Max-Age=${Math.max(0, Math.floor(maxAge))}`;
-}
-
-function clearAdminCookie() {
-  return `admin_token=; Path=${ADMIN_ROOT}; HttpOnly; SameSite=Lax; Secure; Max-Age=0`;
-}
-
-async function adminPosts(status, token) {
-  try {
-    const res = await apiCall(`/posts?status=${status}&limit=50&compact=true`, { token });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
 }
 
 // ---------- Site público ----------
@@ -1332,7 +1261,7 @@ function privacidadePage(origin, env = {}) {
   const body = `<h1>Política de Privacidade</h1>
 <p>Esta política explica como o Blog Turismo trata informações dos visitantes, em linha com a Lei Geral de Proteção de Dados (LGPD).</p>
 <h2>Cookies</h2>
-<p>Este site não usa cookies próprios de rastreamento nem de publicidade por padrão, e não identifica visitantes. O único cookie próprio essencial é o de sessão do painel administrativo (restrito à equipe).</p>
+<p>Este site não usa cookies próprios de rastreamento nem de publicidade por padrão, e não identifica visitantes.</p>
 <p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
 <h2>Análises e consentimento (LGPD)</h2>
 <p>Por padrão, podemos usar estatísticas agregadas e sem cookies (Cloudflare Web Analytics ou Plausible). Tanto o script da Travelpayouts quanto análises opcionais com cookies (como GA4) aguardam o aceite explícito no aviso de privacidade antes do carregamento.</p>
@@ -1853,7 +1782,8 @@ async function newsletterAction(request, origin) {
   const fd = await request.formData();
   const email = String(fd.get("email") || "").trim();
   const consent = Boolean(fd.get("consent_lgpd"));
-  const sourceSlug = String(fd.get("source_slug") || "").trim();
+  const rawSlug = String(fd.get("source_slug") || "").trim();
+  const sourceSlug = /^[a-z0-9-]+$/i.test(rawSlug) ? rawSlug : "";
   const backPath = sourceSlug ? `/post/${encodeURIComponent(sourceSlug)}/` : "/";
   if (!consent || !email.includes("@")) {
     return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=erro` } });
@@ -1913,258 +1843,6 @@ async function tagPage(request, origin, tag, env = {}) {
   );
 }
 
-// ---------- Painel admin (SSR, formulários sem JS) ----------
-
-function adminLoginPage(url, env = {}) {
-  const erro = url.searchParams.get("erro");
-  const body = `<div class="mx-auto" style="max-width:400px">
-${erro ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>` : ""}
-<div class="card border-0 shadow-sm">
-  <div class="card-body p-4 p-md-5">
-    <h1 class="h4 mb-1">Painel do blog</h1>
-    <p class="text-body-secondary small mb-4">Entre com seu usuário e senha.</p>
-    <form method="post" action="${ADMIN_ROOT}/login">
-      <div class="mb-3">
-        <label class="form-label" for="admin-username">Usuário</label>
-        <input class="form-control" type="text" id="admin-username" name="username" value="admin" autocomplete="username" required>
-      </div>
-      <div class="mb-3">
-        <label class="form-label" for="admin-password">Senha</label>
-        <input class="form-control" type="password" id="admin-password" name="password" autocomplete="current-password" required>
-      </div>
-      <button class="btn btn-primary w-100" type="submit" aria-label="Entrar no painel administrativo">Entrar</button>
-    </form>
-  </div>
-</div>
-</div>`;
-  return renderHtmlResponse(
-    {
-      type: "website",
-      title: `Painel — ${DEFAULT_TITLE}`,
-      desc: "Painel administrativo do blog",
-      body,
-      admin: true,
-      robots: "noindex, nofollow",
-      origin: url.origin,
-    },
-    env
-  );
-}
-
-function postAdminRow(post) {
-  const isPublished = post.status === "published";
-  const isPublishable = post.status === "draft" || post.status === "scheduled";
-  const publicUrl = isPublished ? `/post/${esc(post.slug)}/` : null;
-  const igBadge = isPublished && post.ig_post_id
-    ? `<span class="badge text-bg-success" title="ID: ${esc(post.ig_post_id)}">IG</span>`
-    : "";
-  const scheduledAt = post.scheduled_at
-    ? `<div class="small text-body-secondary">Agendado para ${esc(formatDateTimePt(post.scheduled_at))}</div>`
-    : "";
-  return `<div class="list-group-item d-flex flex-wrap align-items-center gap-2">
-  <div class="flex-grow-1">
-    <div class="fw-semibold text-truncate">${esc(post.title)} <span class="text-body-secondary small">#${post.id}</span> ${igBadge}</div>
-    <div class="small text-body-secondary text-truncate">${esc((post.summary || post.meta_description || "").slice(0, 110))}</div>
-    ${scheduledAt}
-  </div>
-  ${publicUrl ? `<a class="btn btn-sm btn-outline-secondary" href="${publicUrl}" target="_blank" rel="noopener">Ver</a>` : ""}
-  ${isPublishable ? `<form method="post" action="${ADMIN_ROOT}/publish"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-primary" type="submit">Publicar agora</button></form>` : ""}
-  ${isPublished && !post.ig_post_id ? `<form method="post" action="${ADMIN_ROOT}/publish-instagram"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Postar no IG</button></form>` : ""}
-  <form method="post" action="${ADMIN_ROOT}/refresh-images"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Imagens</button></form>
-  <form method="post" action="${ADMIN_ROOT}/kit"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-primary" type="submit">Kit</button></form>
-  <form method="post" action="${ADMIN_ROOT}/delete"><input type="hidden" name="id" value="${post.id}"><button class="btn btn-sm btn-outline-danger" type="submit">Excluir</button></form>
-</div>`;
-}
-
-function statusSection(title, badgeClass, posts) {
-  const rows = posts.length
-    ? posts.map(postAdminRow).join("")
-    : `<div class="list-group-item text-body-secondary">Nenhum post.</div>`;
-  return `<div class="card border-0 shadow-sm mb-4">
-  <div class="card-header bg-transparent d-flex align-items-center gap-2">
-    <h2 class="h5 mb-0">${title}</h2>
-    <span class="badge ${badgeClass}">${posts.length}</span>
-  </div>
-  <div class="list-group list-group-flush">${rows}</div>
-</div>`;
-}
-
-async function adminDashboard(request, url, env = {}) {
-  const token = readCookie(request, ADMIN_COOKIE);
-  if (!token) return adminLoginPage(url, env);
-  if (tokenExpired(token)) {
-    const loginUrl = new URL(url);
-    loginUrl.searchParams.set("erro", "Sessão expirada — entre novamente");
-    return adminLoginPage(loginUrl, env);
-  }
-  const msg = url.searchParams.get("msg");
-  const erro = url.searchParams.get("erro");
-  const flash = msg
-    ? `<div class="alert alert-success" role="alert">${esc(msg)}</div>`
-    : erro
-      ? `<div class="alert alert-danger" role="alert">${esc(erro)}</div>`
-      : "";
-
-  const [published, scheduled, drafts] = await Promise.all([
-    adminPosts("published", token),
-    adminPosts("scheduled", token),
-    adminPosts("draft", token),
-  ]);
-
-  const body = `<div class="d-flex justify-content-between align-items-center mb-4">
-  <h1 class="h3 mb-0">Painel</h1>
-  <span class="text-body-secondary small">Sessão ativa</span>
-</div>
-${flash}
-<details class="card border-0 shadow-sm mb-4">
-  <summary class="card-body fw-semibold" style="cursor:pointer">Trocar senha</summary>
-  <form method="post" action="${ADMIN_ROOT}/senha">
-    <div class="card-body pt-0">
-      <div class="row g-2">
-        <div class="col-md-4"><input class="form-control" type="password" name="current_password" placeholder="Senha atual" autocomplete="current-password" required></div>
-        <div class="col-md-4"><input class="form-control" type="password" name="new_password" placeholder="Nova senha" autocomplete="new-password" minlength="4" required></div>
-        <div class="col-md-4"><input class="form-control" type="password" name="confirm_password" placeholder="Confirmar nova senha" autocomplete="new-password" minlength="4" required></div>
-      </div>
-      <button class="btn btn-outline-primary mt-2" type="submit" aria-label="Salvar nova senha de administrador">Salvar nova senha</button>
-    </div>
-  </form>
-</details>
-<form class="card border-0 shadow-sm mb-4" method="post" action="${ADMIN_ROOT}/generate">
-  <div class="card-body">
-    <h2 class="h5 mb-3">Gerar artigo</h2>
-    <div class="row g-2">
-      <div class="col"><input class="form-control" type="text" name="topic" placeholder="Tema (ex.: Roteiro de 2 dias em Paraty)" required minlength="3" maxlength="200"></div>
-      <div class="col-auto"><button class="btn btn-primary" type="submit" aria-label="Gerar novo rascunho de artigo">Gerar rascunho</button></div>
-    </div>
-  </div>
-</form>
-${statusSection("Publicados", "text-bg-success", published)}
-${statusSection("Agendados", "text-bg-warning", scheduled)}
-${statusSection("Rascunhos", "text-bg-secondary", drafts)}`;
-
-  return renderHtmlResponse(
-    {
-      type: "website",
-      title: `Painel — ${DEFAULT_TITLE}`,
-      desc: "Painel administrativo do blog",
-      body,
-      admin: true,
-      robots: "noindex, nofollow",
-      origin: url.origin,
-    },
-    env
-  );
-}
-
-async function adminLoginAction(request) {
-  const fd = await request.formData();
-  const username = String(fd.get("username") || "admin").trim();
-  const password = String(fd.get("password") || "");
-  let data;
-  try {
-    const res = await apiCall("/auth/login", { method: "POST", body: { username, password } });
-    if (!res.ok) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent(res.status === 401 ? "Usuário ou senha incorretos" : "Falha ao entrar (" + res.status + ")"));
-    }
-    data = await res.json();
-  } catch {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("API indisponível — tente novamente"));
-  }
-  return adminRedirect(
-    ADMIN_ROOT,
-    adminSessionCookie(data.token, data.expires_in || 86400)
-  );
-}
-
-async function adminChangePasswordAction(request) {
-  const token = readCookie(request, ADMIN_COOKIE);
-  if (!token) return adminRedirect(ADMIN_ROOT);
-  const fd = await request.formData();
-  const current = String(fd.get("current_password") || "");
-  const next = String(fd.get("new_password") || "");
-  const confirm = String(fd.get("confirm_password") || "");
-  if (next.length < 4) {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Nova senha muito curta (mínimo 4)"));
-  }
-  if (next !== confirm) {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("As senhas não conferem"));
-  }
-  try {
-    const res = await apiCall("/auth/change-password", {
-      method: "POST",
-      token,
-      body: { current_password: current, new_password: next },
-    });
-    if (res.status === 401) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Senha atual inválida"));
-    }
-    if (!res.ok) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Falha ao trocar a senha (" + res.status + ")"));
-    }
-    return adminRedirect(ADMIN_ROOT + "?msg=" + encodeURIComponent("Senha alterada com sucesso"));
-  } catch {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("API indisponível"));
-  }
-}
-
-function adminLogoutAction() {
-  return adminRedirect(ADMIN_ROOT, clearAdminCookie());
-}
-
-async function adminGenerateAction(request) {
-  const token = readCookie(request, ADMIN_COOKIE);
-  if (!token) return adminRedirect(ADMIN_ROOT);
-  const fd = await request.formData();
-  const topic = String(fd.get("topic") || "").trim();
-  if (topic.length < 3) {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Tema muito curto"));
-  }
-  try {
-    const res = await apiCall("/generate/post", { method: "POST", token, body: { topic } });
-    if (res.status === 401) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Sessão expirada — entre novamente"));
-    }
-    if (!res.ok) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Falha ao gerar (" + res.status + ")"));
-    }
-    const data = await res.json();
-    const name = (data.post && data.post.title) || topic;
-    return adminRedirect(ADMIN_ROOT + "?msg=" + encodeURIComponent((data.message || "Artigo gerado") + " — " + name));
-  } catch {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("API indisponível"));
-  }
-}
-
-async function adminPostAction(request, action) {
-  const token = readCookie(request, ADMIN_COOKIE);
-  if (!token) return adminRedirect(ADMIN_ROOT);
-  const fd = await request.formData();
-  const id = parseInt(String(fd.get("id") || ""), 10);
-  if (!Number.isInteger(id) || id <= 0) {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("ID inválido"));
-  }
-  const label =
-    action === "publish" ? "Post publicado" :
-    action === "publish-instagram" ? "Publicado no Instagram" :
-    action === "delete" ? "Post excluído" :
-    action === "kit" ? "Kit de afiliado regenerado" :
-    "Imagens atualizadas";
-  try {
-    const method = action === "delete" ? "DELETE" : "POST";
-    const res = await apiCall(`/posts/${id}/${action}`, { method, token });
-    if (res.status === 401) {
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("Sessão expirada — entre novamente"));
-    }
-    if (!res.ok) {
-      const msg = action === "delete" ? "Não foi possível excluir" : "Não foi possível executar a ação";
-      return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent(`${msg} (${res.status})`));
-    }
-    return adminRedirect(ADMIN_ROOT + "?msg=" + encodeURIComponent(label));
-  } catch {
-    return adminRedirect(ADMIN_ROOT + "?erro=" + encodeURIComponent("API indisponível"));
-  }
-}
-
 // ---------- Main / Fetch Handler ----------
 
 function handleSlugUrl(origin, path) {
@@ -2182,43 +1860,6 @@ async function handleRoute(request, env, ctx, url, path, origin, method) {
       headers: secured({ "Content-Type": "text/plain; charset=utf-8" }),
     });
   }
-
-    // Painel admin (login + ações por formulário)
-    if (path === ADMIN_ROOT || path === ADMIN_ROOT + "/" || path.startsWith(ADMIN_ROOT + "/")) {
-      if (method === "POST") {
-        const reqOrigin = request.headers && typeof request.headers.get === "function" ? request.headers.get("Origin") : null;
-        const reqReferer = request.headers && typeof request.headers.get === "function" ? request.headers.get("Referer") : null;
-        let sourceOrigin = reqOrigin || null;
-        if (!sourceOrigin && reqReferer) {
-          try { sourceOrigin = new URL(reqReferer).origin; } catch {}
-        }
-        if (sourceOrigin && sourceOrigin !== url.origin) {
-          return new Response("Origem não autorizada", {
-            status: 403,
-            headers: secured({ "Content-Type": "text/plain; charset=utf-8" }),
-          });
-        }
-        if (path === ADMIN_ROOT + "/login") return adminLoginAction(request);
-        if (path === ADMIN_ROOT + "/logout") return adminLogoutAction();
-        if (path === ADMIN_ROOT + "/senha") return adminChangePasswordAction(request);
-        if (path === ADMIN_ROOT + "/generate") return adminGenerateAction(request);
-        const action = path.slice((ADMIN_ROOT + "/").length);
-        if (["publish", "publish-instagram", "delete", "refresh-images", "kit"].includes(action)) {
-          return adminPostAction(request, action);
-        }
-        return adminRedirect(ADMIN_ROOT);
-      }
-      // O painel nunca deve ser indexado: além do <meta robots> nas páginas,
-      // marca X-Robots-Tag em qualquer resposta do /admin.
-      const res = await adminDashboard(request, url, env);
-      const headers = new Headers(res.headers);
-      headers.set("X-Robots-Tag", "noindex, nofollow");
-      return new Response(res.body, {
-        status: res.status,
-        statusText: res.statusText,
-        headers,
-      });
-    }
 
     // Verificação do Google Search Console via arquivo HTML (apenas arquivo autorizado pelo proprietário)
     const gscFile = (env?.GOOGLE_VERIFICATION_FILE || "").trim();
@@ -2442,9 +2083,8 @@ export default {
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
     const CACHE_VERSION = "v11";
-    const isAdmin = path === ADMIN_ROOT || path.startsWith(ADMIN_ROOT + "/");
     const hasNoCacheParam = url.pathname === "/buscar" || url.searchParams.has("nl");
-    const isCacheable = method === "GET" && !isAdmin && !path.startsWith("/admin") && !hasNoCacheParam;
+    const isCacheable = method === "GET" && !path.startsWith("/admin") && !hasNoCacheParam;
     const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
     const kvCache = (isCacheable && env?.BLOG_CACHE && typeof env.BLOG_CACHE.get === "function" && typeof env.BLOG_CACHE.put === "function")
       ? env.BLOG_CACHE

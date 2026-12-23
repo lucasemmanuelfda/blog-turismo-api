@@ -26,14 +26,14 @@ def is_ecotourism_topic(topic: str, tags: list[str] | None = None) -> bool:
     return bool(words & NATURE_KEYWORDS)
 
 
-def research_wikipedia_pt(topic: str, timeout: float = 4.0) -> list[str]:
-    """Busca resumo factual gratuito na Wikipedia em português (fail-open)."""
+def _research_wikipedia(topic: str, lang: str = "pt", timeout: float = 4.0) -> list[tuple[str, str]]:
+    """Busca resumo factual gratuito na Wikipedia (pt/en) retornando (linha, url)."""
     clean_topic = (topic or "").strip()
     if not clean_topic:
         return []
     safe_q = urllib.parse.quote(clean_topic[:MAX_QUERY_LEN])
     search_url = (
-        f"https://pt.wikipedia.org/w/api.php?action=opensearch&search={safe_q}"
+        f"https://{lang}.wikipedia.org/w/api.php?action=opensearch&search={safe_q}"
         "&limit=2&namespace=0&format=json"
     )
     try:
@@ -44,7 +44,7 @@ def research_wikipedia_pt(topic: str, timeout: float = 4.0) -> list[str]:
         if not title:
             return []
         summary_url = (
-            "https://pt.wikipedia.org/api/rest_v1/page/summary/"
+            f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/"
             f"{urllib.parse.quote(title.replace(' ', '_'))}"
         )
         summary = http_get_json(summary_url, timeout=timeout)
@@ -55,12 +55,23 @@ def research_wikipedia_pt(topic: str, timeout: float = 4.0) -> list[str]:
         if not extract:
             return []
         snippet = extract[:280].rstrip()
+        label = f"Wikipedia {lang.upper()}"
         if page_url:
-            return [f"- [Wikipedia PT] {title}: {snippet} (Fonte: {page_url})"]
-        return [f"- [Wikipedia PT] {title}: {snippet}"]
+            return [(f"- [{label}] {title}: {snippet} (Fonte: {page_url})", page_url)]
+        return [(f"- [{label}] {title}: {snippet}", "")]
     except Exception as exc:
-        logger.debug("Pesquisa Wikipedia PT ignorada (%s): %s", topic, exc)
+        logger.debug("Pesquisa Wikipedia %s ignorada (%s): %s", lang.upper(), topic, exc)
         return []
+
+
+def research_wikipedia_pt(topic: str, timeout: float = 4.0) -> list[str]:
+    """Busca resumo factual gratuito na Wikipedia em português (fail-open)."""
+    return [line for line, _ in _research_wikipedia(topic, lang="pt", timeout=timeout)]
+
+
+def research_wikipedia_en(topic: str, timeout: float = 4.0) -> list[str]:
+    """Busca resumo factual gratuito na Wikipedia em inglês para destinos globais (fail-open)."""
+    return [line for line, _ in _research_wikipedia(topic, lang="en", timeout=timeout)]
 
 
 def research_pubmed(topic: str, tags: list[str] | None = None, limit: int = 2, timeout: float = 4.0) -> list[str]:
@@ -109,10 +120,14 @@ def research_pubmed(topic: str, tags: list[str] | None = None, limit: int = 2, t
     return results
 
 
-def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout: float = 12.0) -> str:
-    """Trechos em pt-BR sobre o tema, um por linha (deduplicados)."""
+def research_with_sources(
+    topic: str, tags: list[str] | None = None, limit: int = 6, timeout: float = 12.0
+) -> tuple[str, list[str]]:
+    """Retorna (contexto_em_linhas, urls_oficiais_encontradas) sem inventar fontes."""
     snippets: list[str] = []
+    source_urls: list[str] = []
     seen: set[str] = set()
+    seen_urls: set[str] = set()
 
     def _add(lines: list[str]) -> None:
         for text in lines:
@@ -121,8 +136,21 @@ def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout:
                 seen.add(dedupe_key)
                 snippets.append(text)
 
-    # 1. Wikipedia PT (RAG gratuito para dados geográficos e culturais)
-    _add(research_wikipedia_pt(topic, timeout=min(timeout, 4.0)))
+    def _add_url(url: str) -> None:
+        if url and url.startswith("https://") and url not in seen_urls:
+            seen_urls.add(url)
+            source_urls.append(url)
+
+    # 1. Wikipedia PT e, se necessário para destinos globais, Wikipedia EN
+    wiki_pt = _research_wikipedia(topic, lang="pt", timeout=min(timeout, 4.0))
+    for line, url in wiki_pt:
+        _add([line])
+        _add_url(url)
+    if not wiki_pt:
+        wiki_en = _research_wikipedia(topic, lang="en", timeout=min(timeout, 4.0))
+        for line, url in wiki_en:
+            _add([line])
+            _add_url(url)
 
     # 2. PubMed (somente destinos de natureza/ecoturismo/altitude/mergulho)
     _add(research_pubmed(topic, tags=tags, limit=2, timeout=min(timeout, 4.0)))
@@ -144,11 +172,19 @@ def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout:
                 for article in payload.get("articles", []):
                     title = str(article.get("title") or "").strip()
                     desc = str(article.get("description") or "").strip()
+                    art_url = str(article.get("url") or "").strip()
                     text = f"{title}. {desc}".strip() if desc else title
                     if text:
                         news_lines.append(f"- {text}")
+                    _add_url(art_url)
                 _add(news_lines)
             except Exception as exc:
                 logger.warning("Pesquisa via NewsAPI indisponível (%s): %s", safe, exc)
 
-    return "\n".join(snippets[:limit])
+    return "\n".join(snippets[:limit]), source_urls[:6]
+
+
+def research(topic: str, tags: list[str] | None = None, limit: int = 6, timeout: float = 12.0) -> str:
+    """Trechos em pt-BR sobre o tema, um por linha (deduplicados)."""
+    context, _ = research_with_sources(topic, tags=tags, limit=limit, timeout=timeout)
+    return context

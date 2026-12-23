@@ -1,9 +1,8 @@
-import os
+﻿import os
 from types import SimpleNamespace
 
 os.environ.setdefault("DATABASE_URL", "sqlite:///./test_blog.db")
 os.environ.setdefault("ADMIN_KEY", "teste123")
-os.environ["ADMIN_PASSWORD_HASH"] = ""  # testes de login usam ADMIN_KEY; hash real é testado à parte
 os.environ.setdefault("MEMORY_FILE", "test_memory.json")
 os.environ.setdefault("DAILY_TOPICS", "Destino A,Destino B")
 os.environ.setdefault("VALIDATE_IMAGES", "false")
@@ -89,7 +88,7 @@ def test_post_crud():
     assert post["slug"] == "roteiro-de-3-dias-em-gramado"
     assert post["category_id"] == cat["id"]
 
-    r = client.get("/posts/" + post["slug"])
+    r = client.get("/posts/" + post["slug"], headers={"Authorization": "Bearer teste123"})
     assert r.status_code == 200
     assert r.json()["id"] == post["id"]
 
@@ -484,7 +483,7 @@ def test_research_returns_empty_when_no_key(mocker):
     from app.services.research import research
 
     mocker.patch.object(get_settings(), "news_api_key", "")
-    mocker.patch("app.services.research.research_wikipedia_pt", return_value=[])
+    mocker.patch("app.services.research._research_wikipedia", return_value=[])
     mocker.patch("app.services.research.research_pubmed", return_value=[])
     assert research("bonito") == ""
 
@@ -533,9 +532,9 @@ def test_research_injects_into_generate_prompt(mocker):
 
     def fake_research(topic, limit=6, timeout=12.0):
         captured["topic"] = topic
-        return "- fato real de pesquisa"
+        return "- fato real de pesquisa", ["https://pt.wikipedia.org/wiki/Bonito"]
 
-    mocker.patch.object(ai_module, "research", side_effect=fake_research)
+    mocker.patch.object(ai_module, "research_with_sources", side_effect=fake_research)
 
     fake_content = (
         '{"title":"Guia de Bonito","meta_title":"Guia de Bonito",'
@@ -568,221 +567,6 @@ def test_research_injects_into_generate_prompt(mocker):
 # ---------------------------------------------------------------------------
 # Login do painel admin (tokens de sessão)
 # ---------------------------------------------------------------------------
-
-def test_admin_login_success():
-    from app.config import get_settings
-
-    r = client.post("/auth/login", json={"password": get_settings().admin_key})
-    assert r.status_code == 200, r.text
-    body = r.json()
-    assert body["admin"] is True
-    assert body["token"]
-    assert body["expires_in"] > 0
-
-
-def test_admin_login_wrong_password():
-    r = client.post("/auth/login", json={"password": "senha-errada"})
-    assert r.status_code == 401
-
-
-def test_admin_token_grants_write_access():
-    from app.config import get_settings
-
-    r = client.post("/auth/login", json={"password": get_settings().admin_key})
-    token = r.json()["token"]
-
-    r = client.post(
-        "/posts",
-        json={"title": "Post via token", "summary": "s", "content": "# T\n\n" + ("y" * 350)},
-        headers={"Authorization": f"Bearer {token}"},
-    )
-    assert r.status_code == 201, r.text
-    assert r.json()["is_ai_generated"] is False
-    client.delete(f"/posts/{r.json()['id']}", headers={"Authorization": "Bearer teste123"})
-
-
-def test_forged_admin_token_rejected():
-    r = client.post(
-        "/posts",
-        json={"title": "x", "content": "y"},
-        headers={"Authorization": "Bearer 9999999999.4d616c6963696f7573"},
-    )
-    assert r.status_code == 401
-
-
-def test_expired_admin_token_rejected():
-    from app.config import get_settings
-    from app.routers.deps import make_admin_token
-
-    expired = make_admin_token(get_settings().admin_key, ttl_seconds=-1)
-    r = client.post(
-        "/posts",
-        json={"title": "x", "content": "y"},
-        headers={"Authorization": f"Bearer {expired}"},
-    )
-    assert r.status_code == 401
-
-
-def test_admin_login_without_key():
-    from app.config import get_settings
-
-    orig = get_settings().admin_key
-    get_settings().admin_key = ""
-    try:
-        r = client.post("/auth/login", json={"password": "qualquer"})
-    finally:
-        get_settings().admin_key = orig
-    assert r.status_code == 401
-
-
-def test_admin_login_with_password_hash():
-    import bcrypt
-
-    from app.config import get_settings
-
-    settings = get_settings()
-    saved = (settings.admin_key, settings.admin_password_hash)
-    settings.admin_key = ""
-    settings.admin_password_hash = bcrypt.hashpw(b"senha-do-painel", bcrypt.gensalt()).decode()
-    try:
-        r = client.post("/auth/login", json={"password": "senha-do-painel"})
-        assert r.status_code == 200, r.text
-        assert r.json()["token"]
-        token = r.json()["token"]
-
-        r = client.post(
-            "/posts",
-            json={"title": "Post via hash", "summary": "s", "content": "# T\n\n" + ("q" * 350)},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-        assert r.status_code == 201, r.text
-        client.delete(f"/posts/{r.json()['id']}", headers={"Authorization": f"Bearer {token}"})
-
-        r = client.post("/auth/login", json={"password": "senha-errada"})
-        assert r.status_code == 401
-    finally:
-        settings.admin_key, settings.admin_password_hash = saved
-
-
-def test_admin_login_rejects_broken_hash():
-    import bcrypt  # noqa: F401  (garante que bcrypt está instalado)
-
-    from app.config import get_settings
-
-    settings = get_settings()
-    saved = (settings.admin_key, settings.admin_password_hash)
-    settings.admin_key = ""
-    settings.admin_password_hash = "hash-bcrypt-invalido"
-    try:
-        r = client.post("/auth/login", json={"password": "qualquer"})
-        assert r.status_code == 401
-    finally:
-        settings.admin_key, settings.admin_password_hash = saved
-
-
-def test_admin_login_rejects_wrong_username():
-    from app.config import get_settings
-
-    r = client.post(
-        "/auth/login",
-        json={"username": "outro", "password": get_settings().admin_key},
-    )
-    assert r.status_code == 401
-
-
-def test_admin_login_rejects_non_ascii_username():
-    from app.config import get_settings
-
-    r = client.post(
-        "/auth/login",
-        json={"username": "usuário", "password": get_settings().admin_key},
-    )
-    assert r.status_code == 401
-
-
-def _clear_stored_password():
-    from app.database import SessionLocal
-    from app.models import AppSetting
-    from app.routers.auth import ADMIN_PASSWORD_KEY
-
-    db = SessionLocal()
-    try:
-        row = db.get(AppSetting, ADMIN_PASSWORD_KEY)
-        if row:
-            db.delete(row)
-            db.commit()
-    finally:
-        db.close()
-
-
-def test_seed_admin_password_creates_default():
-    import bcrypt
-
-    from app.database import SessionLocal
-    from app.models import AppSetting
-    from app.routers.auth import (
-        ADMIN_PASSWORD_KEY,
-        DEFAULT_ADMIN_PASSWORD,
-        seed_admin_password,
-    )
-
-    _clear_stored_password()
-    seed_admin_password()
-    db = SessionLocal()
-    try:
-        row = db.get(AppSetting, ADMIN_PASSWORD_KEY)
-        assert row is not None
-        assert bcrypt.checkpw(DEFAULT_ADMIN_PASSWORD.encode(), row.value.encode())
-    finally:
-        db.close()
-        _clear_stored_password()
-
-
-def test_change_password_and_login_with_new_password():
-    from app.database import SessionLocal
-    from app.models import AppSetting
-    from app.routers.auth import ADMIN_PASSWORD_KEY
-
-    r = client.post(
-        "/auth/change-password",
-        json={"current_password": "teste123", "new_password": "nova-senha-123"},
-        headers={"Authorization": "Bearer teste123"},
-    )
-    assert r.status_code == 204, r.text
-    try:
-        r = client.post(
-            "/auth/login", json={"username": "admin", "password": "nova-senha-123"}
-        )
-        assert r.status_code == 200, r.text
-        assert r.json()["token"]
-
-        r = client.post(
-            "/auth/login", json={"username": "admin", "password": "teste123"}
-        )
-        assert r.status_code == 401
-    finally:
-        db = SessionLocal()
-        row = db.get(AppSetting, ADMIN_PASSWORD_KEY)
-        if row:
-            db.delete(row)
-            db.commit()
-        db.close()
-
-
-def test_change_password_requires_current_and_auth():
-    r = client.post(
-        "/auth/change-password",
-        json={"current_password": "errada", "new_password": "x12345"},
-        headers={"Authorization": "Bearer teste123"},
-    )
-    assert r.status_code == 401
-
-    r = client.post(
-        "/auth/change-password",
-        json={"current_password": "teste123", "new_password": "x12345"},
-    )
-    assert r.status_code == 401
-
 
 def test_image_validation_rejects_tiff_and_non_jpeg():
     from app.services.images import _is_valid_travel_photo
@@ -982,3 +766,19 @@ def test_memory_topics_purge(tmp_path):
     assert "topico 34" in mem.data["topics"]
     assert "topico 0" not in mem.data["topics"]
 
+
+def test_admin_panel_routes_removed_and_drafts_private():
+    assert client.post("/auth/login", json={"password": "x"}).status_code == 404
+    assert client.get("/posts?status=draft").status_code == 401
+    draft = client.post(
+        "/posts",
+        json={"title": "Rascunho Privado Teste", "summary": "s", "content": "c", "status": "draft"},
+        headers={"Authorization": "Bearer teste123"},
+    )
+    assert draft.status_code == 201
+    pid = draft.json()["id"]
+    try:
+        assert client.get(f"/posts/{pid}").status_code == 404
+        assert client.get(f"/posts/{pid}", headers={"Authorization": "Bearer teste123"}).status_code == 200
+    finally:
+        client.delete(f"/posts/{pid}", headers={"Authorization": "Bearer teste123"})

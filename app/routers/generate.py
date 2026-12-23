@@ -4,13 +4,25 @@ import unicodedata
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, load_only
 
 from app import crud, models, schemas
 from app.config import get_settings
 from app.database import get_db
 from app.routers.deps import require_admin
-from app.services.ai import ai_service
+from app.services.ai import (
+    ai_service,
+    get_reflexion_rules,
+    is_fallback_content,
+    record_reflexion_feedback,
+)
+from app.services.destinations import (
+    mark_topic_failed,
+    mark_topic_generated,
+    pick_next_topic,
+    seed_topic_queue,
+)
 from app.services.images import add_attribution, image_urls, insert_images
 from app.services.memory import memory
 from app.services.trends import SEED_TOPICS as FALLBACK_TOPICS, trends
@@ -41,7 +53,11 @@ def find_cannibalizing_post(db: Session, topic: str, threshold: float = 0.60) ->
     if len(topic_tokens) < 2:
         return None
 
-    posts = db.query(models.Post).filter(models.Post.status.in_(["published", "scheduled", "draft"])).all()
+    posts = db.scalars(
+        select(models.Post)
+        .options(load_only(models.Post.id, models.Post.title, models.Post.slug))
+        .where(models.Post.status.in_(["published", "scheduled", "draft"]))
+    ).all()
     for post in posts:
         post_tokens = _normalize_tokens(post.title) | _normalize_tokens(post.slug.replace("-", " "))
         if len(post_tokens) < 2:
@@ -59,32 +75,52 @@ def _to_post(
     category_name: str | None,
     scheduled_at: datetime | None,
     provider: str = "auto",
+    travel_meta_override: dict | None = None,
 ) -> models.Post:
     category: models.Category | None = None
     if category_name:
         category = crud.get_or_create_category(db, category_name)
 
-    data = ai_service.generate_travel_post(
-        topic=topic,
-        category=category.name if category else "geral",
-        provider=provider,
-    )
+    rules = get_reflexion_rules(db)
+    gen_kwargs = {
+        "topic": topic,
+        "category": category.name if category else "geral",
+        "provider": provider,
+    }
+    if rules:
+        gen_kwargs["reflexion_rules"] = rules
+    data = ai_service.generate_travel_post(**gen_kwargs)
+
+    # Loop Reflexion: avalia o artigo e guarda até 5 regras curtas de melhoria
+    review = ai_service.review_post_quality(data.get("title", topic), data.get("content", ""))
+    if review.get("issues"):
+        record_reflexion_feedback(db, review["issues"])
+
+    # Nunca publica automaticamente se o texto caiu no fallback genérico
+    final_status = "scheduled" if scheduled_at else "draft"
+    if is_fallback_content(data.get("content", "")):
+        final_status = "draft"
+        scheduled_at = None
 
     urls = image_urls(topic, tags=data.get("tags"))
     content, cover = insert_images(data["content"], urls, title=data["title"])
     content = add_attribution(content, urls)
     smeta = data.get("structured_meta") if isinstance(data.get("structured_meta"), dict) else {}
+    tmeta_payload = dict(travel_meta_override or {})
     post = crud.create_post(
         db,
         schemas.PostCreate(
             title=data["title"],
             summary=data["summary"],
             content=content,
-            status="scheduled" if scheduled_at else "draft",
+            status=final_status,
             scheduled_at=scheduled_at,
             keywords=data["keywords"],
             tags=data["tags"],
             kit_recommendations=data.get("kit_recommendations", []),
+            travel_meta=schemas.TravelMeta(**{
+                k: v for k, v in tmeta_payload.items() if k in schemas.TravelMeta.model_fields
+            }),
             structured_meta=schemas.StructuredMeta(**{
                 k: v for k, v in smeta.items() if k in schemas.StructuredMeta.model_fields
             }),
@@ -172,6 +208,54 @@ def _topics_of_the_day() -> list[str]:
 def topics_preview(_: None = Depends(require_admin)):
     """Mostra os temas que seriam gerados hoje (não gera nada)."""
     return _topics_of_the_day()
+
+
+@router.post("/hourly", response_model=schemas.PostRead | dict)
+def generate_hourly(
+    publish: bool = True,
+    db: Session = Depends(get_db),
+    _: None = Depends(require_admin),
+):
+    """Gera 1 post único a partir da fila global de destinos (rotação por região)."""
+    if not ai_service.available:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Geração de conteúdo não configurada.",
+        )
+
+    item = pick_next_topic(db, cannibal_check=find_cannibalizing_post)
+    if item is None:
+        seed_topic_queue(db)
+        item = pick_next_topic(db, cannibal_check=find_cannibalizing_post)
+    if item is None:
+        return {"status": "skipped", "reason": "queue_empty"}
+
+    try:
+        tmeta = {
+            "is_international": item.is_international,
+            "iata_code": item.iata_code or "",
+        }
+        post = _to_post(
+            db,
+            item.topic,
+            None,
+            scheduled_at=None,
+            travel_meta_override=tmeta,
+        )
+        if is_fallback_content(post.content or ""):
+            mark_topic_failed(db, item.id)
+            return schemas.PostRead.model_validate(post)
+        if publish:
+            post = crud.publish_post(db, post.id) or post
+        mark_topic_generated(db, item.id, post.id)
+        return schemas.PostRead.model_validate(post)
+    except Exception as exc:
+        mark_topic_failed(db, item.id)
+        logger.warning("Falha na geração horária para '%s': %s", item.topic, exc)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Falha ao gerar artigo horário.",
+        )
 
 
 @router.post("/daily", response_model=list[schemas.PostRead])

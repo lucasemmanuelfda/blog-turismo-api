@@ -41,19 +41,18 @@ def migrate():
             conn.execute(text("ALTER TABLE posts ADD COLUMN structured_meta TEXT NOT NULL DEFAULT '{}'"))
         if "related_post_id" not in columns:
             conn.execute(text("ALTER TABLE posts ADD COLUMN related_post_id INTEGER REFERENCES posts(id)"))
-        if "ig_post_id" not in columns:
-            conn.execute(text("ALTER TABLE posts ADD COLUMN ig_post_id VARCHAR(100)"))
-        if "ig_published_at" not in columns:
-            conn.execute(text("ALTER TABLE posts ADD COLUMN ig_published_at TIMESTAMP"))
         
         indexes = {idx["name"] for idx in inspector.get_indexes("posts")}
-        for col in ("scheduled_at", "category_id", "related_post_id", "created_at", "published_at"):
+        for col in ("scheduled_at", "category_id", "related_post_id", "created_at"):
             idx_name = f"ix_posts_{col}"
             if idx_name not in indexes:
                 conn.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON posts ({col})"))
         if "ix_posts_status_published_at" not in indexes:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_posts_status_published_at ON posts (status, published_at)"))
         Base.metadata.create_all(bind=conn)
+        if engine.dialect.name == "postgresql":
+            for table_name in Base.metadata.tables:
+                conn.execute(text(f'ALTER TABLE public."{table_name}" ENABLE ROW LEVEL SECURITY'))
 
 
 def get_db():

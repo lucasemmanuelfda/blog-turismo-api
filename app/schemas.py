@@ -141,8 +141,6 @@ class PostRead(BaseModel):
     is_ai_generated: bool
     created_at: datetime
     updated_at: datetime
-    ig_post_id: str | None = None
-    ig_published_at: datetime | None = None
     category_id: int | None
     related_post: RelatedPostRead | None = None
 

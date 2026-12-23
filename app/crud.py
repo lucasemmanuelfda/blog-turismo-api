@@ -54,11 +54,23 @@ def _all_post_slugs(db: Session) -> list[str]:
     return list(db.scalars(select(models.Post.slug)).all())
 
 
+def _parse_json_str_list(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x).strip() for x in parsed if str(x).strip()]
+    except (ValueError, TypeError):
+        pass
+    return [t.strip() for t in str(raw).split(",") if t.strip()]
+
+
 def _post_words(post: models.Post) -> set[str]:
     source = " ".join([
         post.title or "",
-        *post.keywords.split(","),
-        *post.tags.split(","),
+        *_parse_json_str_list(post.keywords),
+        *_parse_json_str_list(post.tags),
     ])
     return {w for w in re.findall(r"[a-z0-9\u00e0-\u00ff]+", source.lower()) if len(w) > 2}
 
@@ -249,8 +261,6 @@ def list_posts(
                 models.Post.is_ai_generated,
                 models.Post.created_at,
                 models.Post.updated_at,
-                models.Post.ig_post_id,
-                models.Post.ig_published_at,
                 models.Post.category_id,
                 models.Post.related_post_id,
             )

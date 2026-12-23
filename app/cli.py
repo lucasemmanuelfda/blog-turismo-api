@@ -29,7 +29,6 @@ from sqlalchemy import func, select
 from app import crud, models
 from app.config import get_settings
 from app.database import Base, SessionLocal, engine, migrate
-from app.routers import auth
 
 
 def cmd_test_connections():
@@ -88,12 +87,10 @@ def cmd_test_connections():
 
 
 def cmd_seed():
-    """Inicializa tabelas, senha de admin e categorias padrao."""
+    """Inicializa tabelas e categorias padrao."""
     print("Inicializando banco e migracoes...")
     Base.metadata.create_all(bind=engine)
     migrate()
-    auth.seed_admin_password()
-    print("  [OK] Senha do admin verificada/semeada.")
 
     default_categories = [
         ("Roteiros", "Roteiros completos e praticos de viagem"),
@@ -109,6 +106,17 @@ def cmd_seed():
             print(f"  [OK] Categoria: {cat.name} ({cat.slug})")
 
     print("Inicializacao concluida com sucesso!")
+
+
+def cmd_seed_topics():
+    """Semeia a fila global de destinos (idempotente)."""
+    from app.services.destinations import seed_topic_queue
+
+    Base.metadata.create_all(bind=engine)
+    migrate()
+    with SessionLocal() as db:
+        added = seed_topic_queue(db)
+    print(f"[OK] Novos destinos globais adicionados à fila: {added}")
 
 
 def cmd_stats():
@@ -235,6 +243,7 @@ def cmd_refresh_all_images():
     import re
     from app.routers.posts import _image_keyword
     from app.services.images import add_attribution, image_urls, insert_images
+    from app.services.validator import _parse_tags
     print("Iniciando atualização de imagens e atribuição com hiperlink...")
     with SessionLocal() as db:
         posts = db.scalars(select(models.Post).where(models.Post.status == "published")).all()
@@ -242,7 +251,7 @@ def cmd_refresh_all_images():
         for idx, post in enumerate(posts, 1):
             topic = _image_keyword(post)
             print(f"[{idx}/{len(posts)}] Atualizando fotos de '{post.title}' (destino: {topic})...")
-            urls = image_urls(topic, tags=post.tags or [])
+            urls = image_urls(topic, tags=_parse_tags(post.tags))
             if urls:
                 content = re.sub(r"!\[[^\]]*\]\((?:https?:\/\/[^)\s]+)\)", "", post.content or "")
                 content = "\n".join(line for line in content.split("\n") if line.strip())
@@ -266,6 +275,9 @@ def main():
 
     # seed
     subparsers.add_parser("seed", help="Inicializa tabelas, senha de admin e categorias padrao")
+
+    # seed-topics
+    subparsers.add_parser("seed-topics", help="Semeia fila global de destinos sem duplicar")
 
     # stats
     subparsers.add_parser("stats", help="Exibe estatisticas de posts e categorias")
@@ -323,6 +335,8 @@ def main():
         cmd_test_connections()
     elif args.command == "seed":
         cmd_seed()
+    elif args.command == "seed-topics":
+        cmd_seed_topics()
     elif args.command == "stats":
         cmd_stats()
     elif args.command == "publish-due":

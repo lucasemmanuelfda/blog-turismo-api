@@ -9,7 +9,7 @@ from openai import OpenAI, APIConnectionError
 
 from app.config import get_settings
 from app.services.memory import memory
-from app.services.research import research
+from app.services.research import research, research_with_sources
 
 logger = logging.getLogger(__name__)
 
@@ -106,13 +106,13 @@ def ensure_quality_gate(content: str, title: str = "") -> str:
 
     if not gate["has_budget"]:
         pieces.append("""
-## Orçamento Estimado Médio
+## Planejamento de Orçamento
 
-| Perfil de Viajante | Hospedagem (diária) | Alimentação (dia) | Passeios | Total Médio / Dia |
+| Perfil de Viajante | Hospedagem | Alimentação | Passeios e Transporte | Observação |
 | :--- | :--- | :--- | :--- | :--- |
-| Mochileiro (Econômico) | R$ 100 - R$ 180 | R$ 60 - R$ 90 | R$ 40 - R$ 80 | R$ 200 - R$ 350 |
-| Conforto (Intermediário) | R$ 250 - R$ 450 | R$ 120 - R$ 200 | R$ 90 - R$ 190 | R$ 460 - R$ 840 |
-| Alto Padrão (Experiência) | R$ 600 - R$ 1.300 | R$ 260 - R$ 480 | R$ 220 - R$ 550 | R$ 1.080 - R$ 2.330 |
+| Econômico | Consulte tarifa da data | Opções locais/mercados | Transporte público e atrações gratuitas | Valores variam conforme temporada e câmbio |
+| Intermediário | Pousadas ou hotéis bem localizados | Mistura de cafés e restaurantes locais | Ingressos antecipados | Compare reservas com antecedência |
+| Alto Padrão | Hotéis boutique ou resorts | Gastronomia autoral | Transfers privados e tours guiados | Confirme taxas locais e cancelamento |
 """.strip())
 
     if not gate["has_faq"]:
@@ -352,12 +352,13 @@ Retorne SOMENTE JSON válido, sem texto antes ou depois:
         language: str | None = None,
         target_audience: str | None = None,
         provider: str = "auto",
+        reflexion_rules: list[str] | None = None,
     ) -> dict[str, Any]:
         lang = language or self.settings.ai_language
         audience = target_audience or "viajantes em geral"
 
         memory_context = memory.context_block(topic)
-        research_context = research(topic)
+        research_context, source_urls = research_with_sources(topic)
         if research_context and len(research_context) > 1500:
             research_context = research_context[:1500]
         research_block = (
@@ -366,10 +367,17 @@ Retorne SOMENTE JSON válido, sem texto antes ou depois:
             if research_context
             else ""
         )
+        rules_block = ""
+        if reflexion_rules:
+            rules_block = (
+                "\nRegras editoriais de revisões anteriores (evite repetir estes erros):\n"
+                + "\n".join(f"- {r}" for r in reflexion_rules[:5])
+                + "\n"
+            )
         user_prompt = f"""
 Crie um artigo completo, autoritativo e aprofundado de turismo sobre: "{topic}".
 Categoria do blog: {category or "geral"}.
-Público-alvo: {audience}.{research_block}
+Público-alvo: {audience}.{research_block}{rules_block}
 
 Memória do blog (evite duplicar títulos já publicados e mantenha coerência com fatos anteriores):
 {memory_context}
@@ -415,6 +423,12 @@ Estrutura obrigatória do artigo:
                 logger.warning("Quality fallback call failed: %s", fb_err)
 
         data["content"] = ensure_quality_gate(data.get("content", ""), data.get("title", ""))
+        if source_urls:
+            smeta = data.get("structured_meta") if isinstance(data.get("structured_meta"), dict) else {}
+            existing_sources = smeta.get("official_sources") if isinstance(smeta.get("official_sources"), list) else []
+            merged = list(dict.fromkeys([str(u) for u in existing_sources if u] + source_urls))[:6]
+            smeta["official_sources"] = merged
+            data["structured_meta"] = smeta
         return data
 
     def generate_kit(self, topic: str) -> list[dict[str, str]]:

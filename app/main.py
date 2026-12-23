@@ -9,7 +9,7 @@ from app import models
 from app.config import get_settings
 from app.database import Base, engine, migrate, get_db
 from sqlalchemy import text
-from app.routers import auth, categories, generate, newsletter, posts
+from app.routers import categories, generate, newsletter, posts
 from app import scheduler as scheduler_module
 
 logging.basicConfig(level=logging.INFO)
@@ -24,7 +24,6 @@ async def lifespan(app: FastAPI):
     global _scheduler
     Base.metadata.create_all(bind=engine)
     migrate()
-    auth.seed_admin_password()
     if settings.environment == "production":
         _scheduler = scheduler_module.start()
     try:
@@ -53,7 +52,6 @@ app.add_middleware(
 app.include_router(posts.router)
 app.include_router(categories.router)
 app.include_router(generate.router)
-app.include_router(auth.router)
 app.include_router(newsletter.router)
 
 
