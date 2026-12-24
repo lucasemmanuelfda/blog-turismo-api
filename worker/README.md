@@ -10,7 +10,7 @@ O layout usa CSS próprio inline, sem frameworks externos de CDN.
 | Rota | Função | Indexação |
 | :--- | :--- | :--- |
 | `/` e `/page/<n>/` | Página inicial com destaque hero, cards paginados e JSON-LD `WebSite` + `Blog`. | `index, follow` |
-| `/post/<slug>/` | Artigo completo com sumário, **Resumo rápido**, blocos contextuais de afiliados, kit Amazon e newsletter. | `index, follow` |
+| `/post/<slug>/` | Artigo completo com sumário, **Resumo rápido**, blocos contextuais de afiliados e kit Amazon. | `index, follow` |
 | `/buscar?q=...` | Busca textual na API com evento `site_search`. | `noindex, follow` |
 | `/categorias` e `/categoria/<slug>/` | Listagem por categoria. | `index` com conteúdo / `noindex` se vazia |
 | `/tag/<tag>/` | Listagem filtrada na API por tag e `compact=true`. | `index` com conteúdo / `noindex` se vazia |

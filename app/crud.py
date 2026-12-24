@@ -450,26 +450,3 @@ def cleanup_orphaned_redirects(db: Session) -> int:
     result = db.execute(stmt)
     db.commit()
     return result.rowcount or 0
-
-
-def subscribe_newsletter(db: Session, email: str, source_slug: str = "") -> models.NewsletterSubscriber:
-    """Registra ou mantém inscrito na newsletter com consentimento LGPD."""
-    clean_email = (email or "").strip().lower()
-    existing = db.scalar(
-        select(models.NewsletterSubscriber).where(models.NewsletterSubscriber.email == clean_email)
-    )
-    if existing:
-        if source_slug and not existing.source_slug:
-            existing.source_slug = source_slug[:240]
-            db.commit()
-            db.refresh(existing)
-        return existing
-    sub = models.NewsletterSubscriber(
-        email=clean_email,
-        consent_lgpd=True,
-        source_slug=(source_slug or "")[:240],
-    )
-    db.add(sub)
-    db.commit()
-    db.refresh(sub)
-    return sub

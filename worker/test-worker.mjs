@@ -597,12 +597,12 @@ async function run() {
   const destHtml = await (await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {})).text();
   check("fase3 hub destino SSR", destHtml.includes('Hub de destino') && destHtml.includes('Roteiro de 3 Dias em Gramado'));
 
-  const nlPostRes = await worker.fetch(new Request(SITE + "/newsletter", {
+  const nlRemoved = await worker.fetch(new Request(SITE + "/newsletter", {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: "email=viajante%40exemplo.com&consent_lgpd=1&source_slug=roteiro-de-3-dias-em-gramado",
+    body: "email=viajante%40exemplo.com&consent_lgpd=1",
   }), {}, {});
-  check("fase3 newsletter lgpd 302 ok", nlPostRes.status === 302 && (nlPostRes.headers.get("Location") || "").includes("nl=ok"));
+  check("newsletter removida retorna 404", nlRemoved.status === 404);
 
   // Validar SHA-256 dinamico tambem no post de ecoturismo
   const natScripts = [...natHtml.matchAll(/<script>(?!.*type="application\/ld\+json")([\s\S]*?)<\/script>/g)];

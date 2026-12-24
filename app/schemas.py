@@ -41,17 +41,6 @@ class StructuredMeta(BaseModel):
     official_sources: list[str] = []
 
 
-class NewsletterSubscribeRequest(BaseModel):
-    email: str = Field(min_length=5, max_length=255)
-    consent_lgpd: bool = False
-    source_slug: str = Field(default="", max_length=240)
-
-
-class NewsletterSubscribeResponse(BaseModel):
-    status: str
-    email: str
-
-
 class CategoryCreate(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str | None = None

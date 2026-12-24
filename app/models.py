@@ -83,16 +83,6 @@ class PostRedirect(Base):
     post: Mapped["Post"] = relationship("Post", backref="redirects", passive_deletes=True)
 
 
-class NewsletterSubscriber(Base):
-    __tablename__ = "newsletter_subscribers"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    email: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
-    consent_lgpd: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    source_slug: Mapped[str] = mapped_column(String(240), default="", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
-
-
 class TopicQueue(Base):
     """Fila persistente de destinos globais com chave canônica única (anti-repetição)."""
 

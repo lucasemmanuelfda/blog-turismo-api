@@ -756,7 +756,6 @@ code { white-space:pre-wrap; background:rgba(13,110,135,.1); padding:.15em .4em;
 .quick-summary { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.15rem 1.25rem; }
 .quick-summary-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:.75rem; }
 .author-box { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.15rem 1.25rem; }
-.newsletter-box { background:var(--bs-tertiary-bg); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1.25rem; }
 .toc a.toc-active { background:var(--bs-card-bg); color:var(--brand-1); font-weight:700; }
 .d-lg-none { display:block; } .d-none { display:none; }
 @media (min-width:992px){ .d-lg-none{display:none!important} .d-lg-block{display:block!important} }
@@ -838,7 +837,7 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 
   const uxInit = `ready(function(){var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}});`;
 
-  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug});if(f.matches("[data-track-newsletter]"))emit("newsletter_signup",{post:pSlug})});`;
+  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug})});`;
 
   const runtimeScript = `(function(){${readyHelper}${trackInit}${consentInit}${wlInit}${uxInit}})();`;
   return { headTags, bodyHtml, runtimeScript };
@@ -1535,36 +1534,7 @@ function shareBarHtml(post, canonical, position = "bottom") {
 </div>`;
 }
 
-function newsletterBoxHtml(slug = "", nlStatus = "") {
-  const alert = nlStatus === "ok"
-    ? `<div class="alert alert-success small mb-3" role="status">Inscrição confirmada! Obrigado por assinar.</div>`
-    : nlStatus === "erro"
-      ? `<div class="alert alert-danger small mb-3" role="alert">Informe um e-mail válido e marque o aceite LGPD.</div>`
-      : "";
-  return `<section class="newsletter-box mt-4" aria-label="Newsletter e checklist de viagem" data-tp-skip="1">
-  <h2 class="h5 mb-2">Receba roteiros e checklist gratuito de viagem</h2>
-  <ul class="small text-body-secondary mb-3">
-    <li>Checklist prático antes do embarque (documentos, clima e bagagem).</li>
-    <li>Novos guias de destinos sem spam.</li>
-  </ul>
-  ${alert}
-  <form method="post" action="/newsletter" data-track-newsletter="1">
-    <input type="hidden" name="source_slug" value="${esc(slug)}">
-    <div class="d-flex flex-wrap gap-2 mb-2">
-      <label class="visually-hidden" for="nl-email-${esc(slug || "home")}">Seu e-mail</label>
-      <input id="nl-email-${esc(slug || "home")}" class="form-control" style="max-width:340px" type="email" name="email" placeholder="seuemail@exemplo.com" required>
-      <button class="btn btn-primary" type="submit">Receber checklist</button>
-    </div>
-    <label class="d-flex align-items-center gap-2 small text-body-secondary">
-      <input class="form-check-input" type="checkbox" name="consent_lgpd" value="1" required>
-      <span>Aceito receber novidades do Blog Turismo conforme a <a href="/privacidade">Política de Privacidade (LGPD)</a>.</span>
-    </label>
-  </form>
-</section>`;
-}
-
 async function postPage(request, origin, slug, env = {}) {
-  const reqUrl = new URL(request.url);
   const resData = await fetchPost(slug);
   if (!resData) {
     return new Response("Artigo não encontrado", {
@@ -1641,7 +1611,6 @@ async function postPage(request, origin, slug, env = {}) {
       ${scientificReferencesHtml(post)}
       ${travelHtml(post, env)}
       ${shareBarHtml(post, canonical, "bottom")}
-      ${newsletterBoxHtml(post.slug, reqUrl.searchParams.get("nl") || "")}
     </div>
   </div>
 </article>`;
@@ -1781,28 +1750,6 @@ async function destinationHubPage(request, origin, destSlug, env = {}) {
     env,
     { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
   );
-}
-
-async function newsletterAction(request, origin) {
-  const fd = await request.formData();
-  const email = String(fd.get("email") || "").trim();
-  const consent = Boolean(fd.get("consent_lgpd"));
-  const rawSlug = String(fd.get("source_slug") || "").trim();
-  const sourceSlug = /^[a-z0-9-]+$/i.test(rawSlug) ? rawSlug : "";
-  const backPath = sourceSlug ? `/post/${encodeURIComponent(sourceSlug)}/` : "/";
-  if (!consent || !email.includes("@")) {
-    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=erro` } });
-  }
-  try {
-    const res = await apiCall("/newsletter/subscribe", {
-      method: "POST",
-      body: { email, consent_lgpd: true, source_slug: sourceSlug },
-    });
-    const statusParam = res.ok ? "ok" : "erro";
-    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=${statusParam}` } });
-  } catch {
-    return new Response(null, { status: 302, headers: { Location: `${origin}${backPath}?nl=erro` } });
-  }
 }
 
 async function tagPage(request, origin, tag, env = {}) {
@@ -2008,7 +1955,7 @@ ${items}
       return new Response(rss, { headers: secured({ "Content-Type": "application/xml; charset=utf-8", ...PUB_CACHE }) });
     }
 
-    // Descoberta: busca, categorias, hubs de destino e newsletter (LGPD)
+    // Descoberta: busca, categorias e hubs de destino
     if (path === "/buscar" || path === "/buscar/") return searchPage(request, origin, env);
     if (path === "/categorias" || path === "/categorias/") return categoriesPage(request, origin, "", env);
     if (path.startsWith("/categoria/")) {
@@ -2018,9 +1965,6 @@ ${items}
     if (path.startsWith("/destino/")) {
       const destSlug = decodeURIComponent(path.slice("/destino/".length).replace(/\/+$/, ""));
       if (destSlug) return destinationHubPage(request, origin, destSlug, env);
-    }
-    if (path === "/newsletter" && method === "POST") {
-      return newsletterAction(request, origin);
     }
 
     // Página de tag: /tag/<tag>/
@@ -2088,7 +2032,7 @@ export default {
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
     const CACHE_VERSION = "v11";
-    const hasNoCacheParam = url.pathname === "/buscar" || url.searchParams.has("nl");
+    const hasNoCacheParam = url.pathname === "/buscar";
     const isCacheable = method === "GET" && !path.startsWith("/admin") && !hasNoCacheParam;
     const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
     const kvCache = (isCacheable && env?.BLOG_CACHE && typeof env.BLOG_CACHE.get === "function" && typeof env.BLOG_CACHE.put === "function")

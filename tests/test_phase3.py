@@ -86,15 +86,7 @@ def test_search_filter_q_and_newsletter_lgpd():
     assert len(items) == 1
     assert items[0]["slug"] == "praias-de-ubatuba"
 
-    bad = client.post("/newsletter/subscribe", json={"email": "a@b.com", "consent_lgpd": False})
-    assert bad.status_code == 400
-
-    ok1 = client.post("/newsletter/subscribe", json={"email": "Viajante@Exemplo.com", "consent_lgpd": True, "source_slug": "praias-de-ubatuba"})
-    assert ok1.status_code == 201
-    assert ok1.json()["email"] == "viajante@exemplo.com"
-
-    ok2 = client.post("/newsletter/subscribe", json={"email": "viajante@exemplo.com", "consent_lgpd": True})
-    assert ok2.status_code == 201
+    assert client.post("/newsletter/subscribe", json={"email": "a@b.com", "consent_lgpd": True}).status_code == 404
 
 
 def test_research_wikipedia_and_urban_pubmed_skip():
