@@ -97,13 +97,14 @@ jobs:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
           set -euo pipefail
-          code=$(curl -sS --connect-timeout 10 --max-time 120 --proto-redir =https \
+          code=$(curl -sS --connect-timeout 10 --max-time 240 --proto-redir =https \
             -o /tmp/gen-hourly.json -w "%{http_code}" -X POST "$API_URL/generate/hourly?publish=true" \
             -H "Authorization: Bearer $ADMIN_KEY" \
-            -H "Content-Type: application/json" || echo "000")
+            -H "Content-Type: application/json" || true)
+          code="${code:-000}"
           echo "Geração global -> HTTP $code"
           echo "- **Global generate:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" -ge 500 ] || [ "$code" = "000" ]; then
+          if [ "$code" = "000" ] || [ "$code" -eq 0 ] || [ "$code" -ge 500 ]; then
             cat /tmp/gen-hourly.json || true
             exit 1
           fi

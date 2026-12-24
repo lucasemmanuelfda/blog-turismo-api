@@ -585,6 +585,7 @@ Estrutura obrigatória do artigo:
                             {"role": "user", "content": user_prompt},
                         ],
                         "temperature": 0.7,
+                        "max_tokens": 4096,
                     }
                     if not is_gemini_or_deepseek:
                         kwargs["response_format"] = {"type": "json_object"}
@@ -604,6 +605,7 @@ Estrutura obrigatória do artigo:
                                 {"role": "user", "content": user_prompt},
                             ],
                             temperature=0.7,
+                            max_tokens=4096,
                         )
                         if resp and resp.choices and getattr(resp.choices[0], "finish_reason", None) == "length":
                             logger.warning("Resposta da LLM truncada por limite de comprimento (finish_reason=length)")
@@ -614,8 +616,9 @@ Estrutura obrigatória do artigo:
                 if attempt == attempts - 1:
                     raise
                 time.sleep(1)
-            except Exception:
-                if attempt == attempts - 1:
+            except Exception as exc:
+                err_s = str(exc).lower()
+                if "429" in err_s or "rate limit" in err_s or "quota" in err_s or attempt == attempts - 1:
                     raise
                 time.sleep(delay * (attempt + 1))
 
