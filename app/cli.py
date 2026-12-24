@@ -223,21 +223,6 @@ def cmd_self_audit(fix: bool = False, check_media: bool = False, limit: int = 20
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
-def cmd_apply_pilot(backup_path: str | None = None, dry_run: bool = False, supabase_remote: str | None = None):
-    """Aplica o piloto verified_programs e structured_meta com backup prévio."""
-    import json
-    from app.services.pilot import apply_pilot, apply_pilot_supabase
-
-    if supabase_remote:
-        result = apply_pilot_supabase(supabase_remote, backup_path=backup_path, dry_run=dry_run)
-    else:
-        Base.metadata.create_all(bind=engine)
-        migrate()
-        with SessionLocal() as db:
-            result = apply_pilot(db, backup_path=backup_path, dry_run=dry_run)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
-
-
 def cmd_refresh_all_images():
     """Atualiza as fotos e atribuição com hiperlink de todos os posts publicados."""
     import re
@@ -323,12 +308,6 @@ def main():
     audit_parser.add_argument("--limit", type=int, default=200, help="Limite de posts inspecionados")
     audit_parser.add_argument("--max-fixes", type=int, default=20, help="Limite de posts corrigidos por execucao")
 
-    # apply-pilot
-    pilot_parser = subparsers.add_parser("apply-pilot", help="Aplica piloto verified_programs e structured_meta")
-    pilot_parser.add_argument("--backup", type=str, default=None, help="Caminho do arquivo JSON de backup")
-    pilot_parser.add_argument("--dry-run", action="store_true", help="Simula sem gravar alteracoes")
-    pilot_parser.add_argument("--supabase-remote", type=str, default=None, help="Project ref do Supabase remoto")
-
     args = parser.parse_args()
 
     if args.command == "test-connections":
@@ -357,8 +336,6 @@ def main():
         cmd_refresh_all_images()
     elif args.command == "self-audit":
         cmd_self_audit(args.fix, args.check_media, args.limit, args.max_fixes)
-    elif args.command == "apply-pilot":
-        cmd_apply_pilot(args.backup, args.dry_run, args.supabase_remote)
 
 
 if __name__ == "__main__":

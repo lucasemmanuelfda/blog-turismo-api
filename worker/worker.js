@@ -112,13 +112,22 @@ function buildStaticCsp(env = {}, hashTokens = []) {
   ]);
   const connectSrc = cspList([
     driveOrigin,
+    driveOrigin && "https://www.travelpayouts.com",
     wlOrigin,
     provider === "cf" && cfToken && "https://cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
     provider === "ga4" && gaId && "https://www.google-analytics.com https://*.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://www.googletagmanager.com",
   ]);
+  const styleSrc = cspList([
+    "'unsafe-inline'",
+    driveOrigin && "https://fonts.googleapis.com",
+    driveOrigin,
+  ]);
+  const fontSrc = cspList([
+    driveOrigin && "https://fonts.gstatic.com",
+  ]);
   const frameSrc = wlOrigin ? wlOrigin : "'none'";
-  return `default-src 'self'; img-src * data:; media-src *; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src ${frameSrc}; form-action 'self'; upgrade-insecure-requests; script-src ${scriptSrc}; connect-src ${connectSrc}`;
+  return `default-src 'self'; img-src * data:; media-src *; style-src ${styleSrc}; font-src ${fontSrc}; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; frame-src ${frameSrc}; form-action 'self'; upgrade-insecure-requests; script-src ${scriptSrc}; connect-src ${connectSrc}`;
 }
 
 const CSP = buildStaticCsp({}, [
@@ -349,12 +358,20 @@ function mdToHtml(md, toc, postTitle = "") {
       out.push(`<ul>${items.join("")}</ul>`);
       continue;
     }
-    // Lista ordenada
+    // Lista ordenada (mantém o mesmo <ol> mesmo com linhas em branco entre itens)
     if (/^\s*\d+[.)]\s+/.test(l)) {
       const items = [];
-      while (i < lines.length && /^\s*\d+[.)]\s+/.test(lines[i])) {
-        items.push(`<li>${inlineSafe(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
-        i++;
+      while (i < lines.length) {
+        if (/^\s*\d+[.)]\s+/.test(lines[i])) {
+          items.push(`<li>${inlineSafe(lines[i].replace(/^\s*\d+[.)]\s+/, ""))}</li>`);
+          i++;
+          continue;
+        }
+        if (lines[i].trim() === "" && i + 1 < lines.length && /^\s*\d+[.)]\s+/.test(lines[i + 1])) {
+          i++;
+          continue;
+        }
+        break;
       }
       out.push(`<ol>${items.join("")}</ol>`);
       continue;
@@ -761,7 +778,7 @@ code { white-space:pre-wrap; background:rgba(13,110,135,.1); padding:.15em .4em;
 @media (min-width:992px){ .d-lg-none{display:none!important} .d-lg-block{display:block!important} }
 .nav-link, .btn, .form-check-input { min-height:44px; }
 .btn-sm { min-height:44px; }
-.back-to-top { position:fixed; bottom:1.25rem; right:1.25rem; z-index:1040; box-shadow:var(--shadow-hover); }
+.back-to-top { position:fixed; bottom:4.5rem; right:1.25rem; z-index:1040; box-shadow:var(--shadow-hover); }
 .back-to-top[hidden] { display:none!important; }
 .consent-bar { position:fixed; bottom:1rem; right:1rem; left:1rem; max-width:520px; margin-inline:auto; z-index:1060; background:var(--bs-card-bg); color:var(--bs-body-color); border:1px solid var(--bs-card-border-color); border-radius:var(--bs-card-border-radius); padding:1rem 1.15rem; box-shadow:var(--shadow-hover); }
 .consent-bar[hidden] { display:none!important; }
@@ -1709,49 +1726,6 @@ ${catSlug ? `<div class="row g-4 post-grid">${posts.length ? cardsHtml(posts) : 
   );
 }
 
-async function destinationHubPage(request, origin, destSlug, env = {}) {
-  const pretty = destSlug.replace(/-/g, " ");
-  let posts = [];
-  try {
-    posts = await fetchPosts(50, 0, { compact: "true", tag: pretty });
-    if (!posts.length) {
-      posts = await fetchPosts(50, 0, { compact: "true" });
-    }
-  } catch {
-    posts = [];
-  }
-  const norm = destSlug.toLowerCase();
-  const filtered = posts.filter((p) => {
-    const inTags = (p.tags || []).some((t) => slugTag(String(t)) === norm || String(t).toLowerCase() === norm.replace(/-/g, " "));
-    const inSlug = String(p.slug || "").toLowerCase().includes(norm);
-    return inTags || inSlug;
-  });
-  const prettyTitle = pretty.charAt(0).toUpperCase() + pretty.slice(1);
-  const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
-  <li class="breadcrumb-item"><a href="/">Início</a></li>
-  <li class="breadcrumb-item active" aria-current="page">Destino: ${esc(prettyTitle)}</li>
-</ol></nav>
-<div class="d-flex flex-wrap align-items-center gap-2 mb-4">
-  <span class="badge rounded-pill text-bg-primary">Hub de destino</span>
-  <h1 class="h2 mb-0">Guia e roteiros: ${esc(prettyTitle)}</h1>
-</div>
-<div class="row g-4 post-grid">${filtered.length ? cardsHtml(filtered) : `<div class="col-12"><p class="text-body-secondary mb-0">Nenhum roteiro publicado para este destino ainda.</p></div>`}</div>`;
-  return renderHtmlResponse(
-    {
-      type: "website",
-      title: `Destino: ${prettyTitle} — ${DEFAULT_TITLE}`,
-      desc: `Roteiros e guias práticos sobre ${prettyTitle}.`,
-      canonical: filtered.length ? `${origin}/tag/${esc(slugTag(pretty))}/` : `${origin}/destino/${esc(slugTag(pretty))}/`,
-      origin,
-      robots: "noindex, follow",
-      body,
-      jsonld: blogJsonLd(origin),
-    },
-    env,
-    { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
-  );
-}
-
 async function tagPage(request, origin, tag, env = {}) {
   const pretty = tag.replace(/-/g, " ");
   const lower = pretty.toLowerCase();
@@ -1964,7 +1938,12 @@ ${items}
     }
     if (path.startsWith("/destino/")) {
       const destSlug = decodeURIComponent(path.slice("/destino/".length).replace(/\/+$/, ""));
-      if (destSlug) return destinationHubPage(request, origin, destSlug, env);
+      if (destSlug) {
+        return new Response(null, {
+          status: 301,
+          headers: { Location: `${origin}/tag/${slugTag(destSlug)}/` },
+        });
+      }
     }
 
     // Página de tag: /tag/<tag>/

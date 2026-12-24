@@ -594,8 +594,8 @@ async function run() {
   check("fase3 busca SSR", searchHtml.includes('data-track-search="1"') && searchHtml.includes('Roteiro de 3 Dias em Gramado'));
   const catHtml = await (await worker.fetch(new Request(SITE + "/categoria/roteiros/"), {}, {})).text();
   check("fase3 categorias SSR", catHtml.includes('Roteiros') && catHtml.includes('/categorias'));
-  const destHtml = await (await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {})).text();
-  check("fase3 hub destino SSR", destHtml.includes('Hub de destino') && destHtml.includes('Roteiro de 3 Dias em Gramado'));
+  const destRes = await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {});
+  check("fase3 hub destino redireciona 301 para tag", destRes.status === 301 && destRes.headers.get("Location") === SITE + "/tag/gramado/");
 
   const nlRemoved = await worker.fetch(new Request(SITE + "/newsletter", {
     method: "POST",
@@ -636,8 +636,7 @@ async function run() {
   const tagEmptyRes = await worker.fetch(new Request(SITE + "/tag/nao-existe/"), {}, {});
   const catEmptyRes = await worker.fetch(new Request(SITE + "/categoria/vazia/"), {}, {});
   const destHubRes = await worker.fetch(new Request(SITE + "/destino/gramado/"), {}, {});
-  const destHubHtml = await destHubRes.text();
-  check("fase4 hubs vazios ou duplicados tem noindex", tagEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && catEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && destHubRes.headers.get("X-Robots-Tag") === "noindex, follow" && destHubHtml.includes('rel="canonical" href="' + SITE + '/tag/gramado/"'));
+  check("fase4 hubs vazios ou duplicados tem noindex", tagEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && catEmptyRes.headers.get("X-Robots-Tag") === "noindex, follow" && destHubRes.status === 301 && destHubRes.headers.get("Location") === SITE + "/tag/gramado/");
 
   check("fase4 imagens relacionadas com width height decoding", post.includes('width="960" height="540" loading="lazy" decoding="async"'));
 
