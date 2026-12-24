@@ -67,11 +67,63 @@ pub fn normalize_database_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Strips non-libpq query params (`pgbouncer`, `connection_limit`, `pool_timeout`)
-/// that Prisma/Supabase connection strings sometimes include so `PgConnectOptions` parses cleanly.
+/// Encodes RFC 3986 reserved characters inside a userinfo component while preserving
+/// existing valid `%XX` percent-escapes (so already-encoded passwords are never double-encoded).
+fn encode_userinfo_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push(bytes[i + 1] as char);
+            out.push(bytes[i + 2] as char);
+            i += 3;
+            continue;
+        }
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Repairs PostgreSQL URIs whose password contains unescaped special characters (`@`, `:`, `#`,
+/// `?`, `/`, `[`, `]`, `%`, spaces) and strips non-libpq pooler query params (`pgbouncer`,
+/// `connection_limit`, `pool_timeout`) so `PgConnectOptions::from_str` parses cleanly.
 pub fn clean_postgres_url(raw: &str) -> String {
-    let Ok(mut parsed) = Url::parse(raw) else {
-        return raw.to_string();
+    let candidate = if Url::parse(raw).is_ok() {
+        raw.to_string()
+    } else if let Some((scheme, rest)) = raw.split_once("://") {
+        // Use the last `@` as the userinfo/host separator because Postgres hostnames never contain `@`.
+        if let Some((userinfo, host_and_rest)) = rest.rsplit_once('@') {
+            let encoded_userinfo = match userinfo.split_once(':') {
+                Some((user, pass)) => format!(
+                    "{}:{}",
+                    encode_userinfo_component(user),
+                    encode_userinfo_component(pass)
+                ),
+                None => encode_userinfo_component(userinfo),
+            };
+            format!("{scheme}://{encoded_userinfo}@{host_and_rest}")
+        } else {
+            raw.to_string()
+        }
+    } else {
+        raw.to_string()
+    };
+
+    let Ok(mut parsed) = Url::parse(&candidate) else {
+        return candidate;
     };
     let kept: Vec<(String, String)> = parsed
         .query_pairs()
@@ -84,7 +136,7 @@ pub fn clean_postgres_url(raw: &str) -> String {
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     if kept.len() == parsed.query_pairs().count() {
-        return raw.to_string();
+        return candidate;
     }
     if kept.is_empty() {
         parsed.set_query(None);
@@ -94,11 +146,37 @@ pub fn clean_postgres_url(raw: &str) -> String {
     parsed.to_string()
 }
 
+/// Parses `raw_url` into `PgConnectOptions` with `statement_cache_capacity(0)` for PgBouncer/Supavisor.
+pub fn parse_postgres_options(raw_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
+    let cleaned = clean_postgres_url(raw_url);
+    match PgConnectOptions::from_str(&cleaned) {
+        Ok(opts) => Ok(opts.statement_cache_capacity(0)),
+        Err(e) => {
+            // Safe structural diagnostic — NEVER log raw URL, user, password, or host.
+            let url_parse_ok = Url::parse(&cleaned).is_ok();
+            let has_at = cleaned.contains('@');
+            let has_port_sep = cleaned
+                .rsplit_once('@')
+                .and_then(|(_, after)| after.split('/').next())
+                .is_some_and(|hp| hp.contains(':'));
+            let port_segment_len = cleaned
+                .rsplit_once('@')
+                .and_then(|(_, after)| after.split('/').next())
+                .and_then(|hp| hp.rsplit_once(':').map(|(_, p)| p.len()));
+            Err(sqlx::Error::Configuration(
+                format!(
+                    "{e} (url_parse_ok={url_parse_ok}, has_at={has_at}, has_port_sep={has_port_sep}, port_len={port_segment_len:?})"
+                )
+                .into(),
+            ))
+        }
+    }
+}
+
 pub async fn connect(raw_url: &str) -> Result<DbPool, sqlx::Error> {
     let url = normalize_database_url(raw_url);
     if url.starts_with("postgresql://") {
-        let cleaned = clean_postgres_url(&url);
-        let pg_opts = PgConnectOptions::from_str(&cleaned)?.statement_cache_capacity(0);
+        let pg_opts = parse_postgres_options(&url)?;
         let pool = PgPoolOptions::new()
             .max_connections(5)
             .acquire_timeout(Duration::from_secs(15))
@@ -382,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn cleans_postgres_pooler_query_params() {
+    fn cleans_postgres_pooler_query_params_and_repairs_passwords() {
         assert_eq!(
             clean_postgres_url(
                 "postgresql://u:p@h:6543/postgres?pgbouncer=true&sslmode=require&connection_limit=5&pool_timeout=10"
@@ -397,5 +475,19 @@ mod tests {
             clean_postgres_url("postgresql://u:p@h:5432/postgres?sslmode=require"),
             "postgresql://u:p@h:5432/postgres?sslmode=require"
         );
+
+        // Unescaped special characters in password (matches psycopg2 / SQLAlchemy lenient parsing)
+        let tricky = "postgresql://postgres.ref:p@ss:w#rd?1/2[3]%ok@aws-0-sa-east-1.pooler.supabase.com:6543/postgres?pgbouncer=true&sslmode=require";
+        let repaired = clean_postgres_url(tricky);
+        assert_eq!(
+            repaired,
+            "postgresql://postgres.ref:p%40ss%3Aw%23rd%3F1%2F2%5B3%5D%25ok@aws-0-sa-east-1.pooler.supabase.com:6543/postgres?sslmode=require"
+        );
+        assert!(parse_postgres_options(tricky).is_ok());
+
+        // Already-encoded percent escape is NOT double-encoded
+        let already = "postgresql://u:p%40ss@h:6543/postgres";
+        assert_eq!(clean_postgres_url(already), already);
+        assert!(parse_postgres_options(already).is_ok());
     }
 }
