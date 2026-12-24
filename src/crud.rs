@@ -60,6 +60,7 @@ pub async fn get_setting(pool: &DbPool, key: &str) -> Result<Option<String>, sql
         }
         DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT value FROM app_settings WHERE key = $1")
+                .persistent(false)
                 .bind(key)
                 .fetch_optional(p)
                 .await
@@ -84,6 +85,7 @@ pub async fn set_setting(pool: &DbPool, key: &str, value: &str) -> Result<(), sq
                 "INSERT INTO app_settings (key, value) VALUES ($1, $2) \
                  ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value",
             )
+            .persistent(false)
             .bind(key)
             .bind(value)
             .execute(p)
@@ -108,6 +110,7 @@ pub async fn list_categories(pool: &DbPool) -> Result<Vec<CategoryRead>, sqlx::E
             sqlx::query_as(
                 "SELECT id, name, slug, description, created_at FROM categories ORDER BY name ASC",
             )
+            .persistent(false)
             .fetch_all(p)
             .await?
         }
@@ -129,6 +132,7 @@ pub async fn get_category(pool: &DbPool, category_id: i32) -> Result<Option<Cate
             sqlx::query_as(
                 "SELECT id, name, slug, description, created_at FROM categories WHERE id = $1",
             )
+            .persistent(false)
             .bind(category_id)
             .fetch_optional(p)
             .await?
@@ -155,6 +159,7 @@ pub async fn get_or_create_category(
             sqlx::query_as(
                 "SELECT id, name, slug, description, created_at FROM categories WHERE name = $1",
             )
+            .persistent(false)
             .bind(name)
             .fetch_optional(p)
             .await?
@@ -166,7 +171,7 @@ pub async fn get_or_create_category(
 
     let slugs: Vec<String> = match pool {
         DbPool::Sqlite(p) => sqlx::query_scalar("SELECT slug FROM categories").fetch_all(p).await?,
-        DbPool::Postgres(p) => sqlx::query_scalar("SELECT slug FROM categories").fetch_all(p).await?,
+        DbPool::Postgres(p) => sqlx::query_scalar("SELECT slug FROM categories").persistent(false).fetch_all(p).await?,
     };
     let slug = unique_slug(name, &slugs);
     let now = utcnow();
@@ -189,6 +194,7 @@ pub async fn get_or_create_category(
                 "INSERT INTO categories (name, slug, description, created_at) \
                  VALUES ($1, $2, $3, $4) RETURNING id, name, slug, description, created_at",
             )
+            .persistent(false)
             .bind(name)
             .bind(&slug)
             .bind(description)
@@ -264,7 +270,7 @@ fn post_has_tag(tags_raw: &str, target_norm: &str) -> bool {
 async fn all_post_slugs(pool: &DbPool) -> Result<Vec<String>, sqlx::Error> {
     match pool {
         DbPool::Sqlite(p) => sqlx::query_scalar("SELECT slug FROM posts").fetch_all(p).await,
-        DbPool::Postgres(p) => sqlx::query_scalar("SELECT slug FROM posts").fetch_all(p).await,
+        DbPool::Postgres(p) => sqlx::query_scalar("SELECT slug FROM posts").persistent(false).fetch_all(p).await,
     }
 }
 
@@ -282,6 +288,7 @@ async fn get_post_raw(pool: &DbPool, post_id: i32) -> Result<Option<PostRow>, sq
         }
         DbPool::Postgres(p) => {
             sqlx::query_as(&format!("{sql}$1"))
+                .persistent(false)
                 .bind(post_id)
                 .fetch_optional(p)
                 .await
@@ -294,7 +301,7 @@ pub async fn fetch_post_light_all(pool: &DbPool) -> Result<Vec<PostLightRow>, sq
                FROM posts ORDER BY id ASC";
     match pool {
         DbPool::Sqlite(p) => sqlx::query_as(sql).fetch_all(p).await,
-        DbPool::Postgres(p) => sqlx::query_as(sql).fetch_all(p).await,
+        DbPool::Postgres(p) => sqlx::query_as(sql).persistent(false).fetch_all(p).await,
     }
 }
 
@@ -322,6 +329,7 @@ async fn find_best_related_id(
                 "SELECT id, title, slug, keywords, tags, structured_meta, category_id, status, related_post_id \
                  FROM posts WHERE id != $1 ORDER BY id DESC LIMIT 50",
             )
+            .persistent(false)
             .bind(self_id)
             .fetch_all(p)
             .await?
@@ -378,6 +386,7 @@ pub async fn create_post(pool: &DbPool, data: &PostCreate) -> Result<PostRead, s
         }
         DbPool::Postgres(p) => {
             sqlx::query("DELETE FROM post_redirects WHERE old_slug = $1")
+                .persistent(false)
                 .bind(&target_slug)
                 .execute(p)
                 .await?;
@@ -466,6 +475,7 @@ pub async fn create_post(pool: &DbPool, data: &PostCreate) -> Result<PostRead, s
                 ) VALUES ($1, $2, $3, $4, $5, NULL, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, FALSE, $16, $17, $18, $19)
                 RETURNING id",
             )
+            .persistent(false)
             .bind(&data.title)
             .bind(&target_slug)
             .bind(&data.summary)
@@ -523,6 +533,7 @@ pub async fn set_post_ai_metadata(
             sqlx::query(
                 "UPDATE posts SET cover_image = $1, image_prompt = $2, is_ai_generated = $3, updated_at = $4 WHERE id = $5",
             )
+            .persistent(false)
             .bind(cover_image)
             .bind(image_prompt)
             .bind(is_ai_generated)
@@ -556,6 +567,7 @@ pub async fn set_post_content_and_cover(
             sqlx::query(
                 "UPDATE posts SET content = $1, cover_image = $2, updated_at = $3 WHERE id = $4",
             )
+            .persistent(false)
             .bind(content)
             .bind(cover_image)
             .bind(now)
@@ -584,6 +596,7 @@ pub async fn set_post_category_id(
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE posts SET category_id = $1, updated_at = $2 WHERE id = $3")
+                .persistent(false)
                 .bind(category_id)
                 .bind(now)
                 .bind(post_id)
@@ -611,6 +624,7 @@ pub async fn set_post_related_id(
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE posts SET related_post_id = $1, updated_at = $2 WHERE id = $3")
+                .persistent(false)
                 .bind(related_post_id)
                 .bind(now)
                 .bind(post_id)
@@ -636,6 +650,7 @@ pub async fn set_post_created_at(
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE posts SET created_at = $1 WHERE id = $2")
+                .persistent(false)
                 .bind(created_at)
                 .bind(post_id)
                 .execute(p)
@@ -735,7 +750,10 @@ pub async fn list_posts(
                     .push(" OFFSET ")
                     .push_bind(filter.offset);
             }
-            qb.build_query_as::<PostJoinedRow>().fetch_all(p).await?
+            qb.build_query_as::<PostJoinedRow>()
+                .persistent(false)
+                .fetch_all(p)
+                .await?
         }
     };
 
@@ -764,6 +782,7 @@ pub async fn get_post(pool: &DbPool, post_id: i32) -> Result<Option<PostRead>, s
         }
         DbPool::Postgres(p) => {
             sqlx::query_as(&format!("{sql}$1"))
+                .persistent(false)
                 .bind(post_id)
                 .fetch_optional(p)
                 .await?
@@ -783,6 +802,7 @@ pub async fn get_post_by_slug(pool: &DbPool, slug: &str) -> Result<Option<PostRe
         }
         DbPool::Postgres(p) => {
             sqlx::query_as(&format!("{sql}$1"))
+                .persistent(false)
                 .bind(slug)
                 .fetch_optional(p)
                 .await?
@@ -807,6 +827,7 @@ pub async fn get_post_by_slug_or_redirect(
         }
         DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT post_id FROM post_redirects WHERE old_slug = $1")
+                .persistent(false)
                 .bind(slug)
                 .fetch_optional(p)
                 .await?
@@ -841,6 +862,7 @@ pub async fn publish_post(pool: &DbPool, post_id: i32) -> Result<Option<PostRead
             sqlx::query(
                 "UPDATE posts SET status = 'published', published_at = $1, updated_at = $2 WHERE id = $3",
             )
+            .persistent(false)
             .bind(published_at)
             .bind(now)
             .bind(post_id)
@@ -870,6 +892,7 @@ pub async fn publish_due_posts(pool: &DbPool, now: NaiveDateTime) -> Result<u64,
                 "UPDATE posts SET status = 'published', published_at = $1, updated_at = $2 \
                  WHERE status = 'scheduled' AND scheduled_at IS NOT NULL AND scheduled_at <= $3",
             )
+            .persistent(false)
             .bind(now)
             .bind(now)
             .bind(now)
@@ -912,6 +935,7 @@ pub async fn update_post(
                 }
                 DbPool::Postgres(p) => {
                     sqlx::query("DELETE FROM post_redirects WHERE old_slug = $1")
+                        .persistent(false)
                         .bind(new_slug)
                         .execute(p)
                         .await?;
@@ -919,6 +943,7 @@ pub async fn update_post(
                         "INSERT INTO post_redirects (old_slug, post_id, created_at) VALUES ($1, $2, $3) \
                          ON CONFLICT(old_slug) DO UPDATE SET post_id = EXCLUDED.post_id",
                     )
+                    .persistent(false)
                     .bind(&old_slug)
                     .bind(post_id)
                     .bind(now)
@@ -1024,6 +1049,7 @@ pub async fn update_post(
                     related_post_id = $17, updated_at = $18
                  WHERE id = $19",
             )
+            .persistent(false)
             .bind(&post.title)
             .bind(&post.slug)
             .bind(&post.summary)
@@ -1070,14 +1096,17 @@ pub async fn delete_post(pool: &DbPool, post_id: i32) -> Result<bool, sqlx::Erro
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE posts SET related_post_id = NULL WHERE related_post_id = $1")
+                .persistent(false)
                 .bind(post_id)
                 .execute(p)
                 .await?;
             sqlx::query("DELETE FROM post_redirects WHERE post_id = $1")
+                .persistent(false)
                 .bind(post_id)
                 .execute(p)
                 .await?;
             sqlx::query("DELETE FROM posts WHERE id = $1")
+                .persistent(false)
                 .bind(post_id)
                 .execute(p)
                 .await?
@@ -1168,6 +1197,7 @@ pub async fn cleanup_stale_drafts(pool: &DbPool, older_than_days: i64) -> Result
         }
         DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT id FROM posts WHERE status = 'draft' AND created_at < $1")
+                .persistent(false)
                 .bind(cutoff)
                 .fetch_all(p)
                 .await?
@@ -1193,6 +1223,7 @@ pub async fn cleanup_orphaned_redirects(pool: &DbPool) -> Result<u64, sqlx::Erro
         DbPool::Postgres(p) => sqlx::query(
             "DELETE FROM post_redirects WHERE post_id NOT IN (SELECT id FROM posts)",
         )
+        .persistent(false)
         .execute(p)
         .await?
         .rows_affected(),
@@ -1211,6 +1242,7 @@ pub async fn count_posts_by_status(pool: &DbPool) -> Result<HashMap<String, i64>
         }
         DbPool::Postgres(p) => {
             sqlx::query_as("SELECT status, COUNT(*)::BIGINT FROM posts GROUP BY status")
+                .persistent(false)
                 .fetch_all(p)
                 .await?
         }
@@ -1227,6 +1259,7 @@ pub async fn count_queue_by_status(pool: &DbPool) -> Result<HashMap<String, i64>
         }
         DbPool::Postgres(p) => {
             sqlx::query_as("SELECT status, COUNT(*)::BIGINT FROM topic_queue GROUP BY status")
+                .persistent(false)
                 .fetch_all(p)
                 .await?
         }
@@ -1251,6 +1284,7 @@ pub async fn latest_published_post_summary(
                 "SELECT slug, published_at FROM posts WHERE status = 'published' \
                  ORDER BY published_at DESC NULLS LAST, id DESC LIMIT 1",
             )
+            .persistent(false)
             .fetch_optional(p)
             .await
         }
@@ -1262,6 +1296,7 @@ pub async fn count_total_posts(pool: &DbPool) -> Result<i64, sqlx::Error> {
         DbPool::Sqlite(p) => sqlx::query_scalar("SELECT COUNT(*) FROM posts").fetch_one(p).await,
         DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM posts")
+                .persistent(false)
                 .fetch_one(p)
                 .await
         }
@@ -1291,6 +1326,7 @@ pub async fn add_redirect(
                 "INSERT INTO post_redirects (old_slug, post_id, created_at) VALUES ($1, $2, $3) \
                  ON CONFLICT(old_slug) DO UPDATE SET post_id = EXCLUDED.post_id",
             )
+            .persistent(false)
             .bind(old_slug)
             .bind(post_id)
             .bind(now)
@@ -1310,6 +1346,7 @@ pub async fn list_redirect_slugs(pool: &DbPool) -> Result<Vec<String>, sqlx::Err
         }
         DbPool::Postgres(p) => {
             sqlx::query_scalar("SELECT old_slug FROM post_redirects")
+                .persistent(false)
                 .fetch_all(p)
                 .await
         }
