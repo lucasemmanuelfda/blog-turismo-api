@@ -210,6 +210,24 @@ def test_self_audit_endpoint_fixes_post():
         assert "# Roteiro de Praias em Maceió" not in updated.content
 
 
+def test_deterministic_travel_meta_validator():
+    from app.services.validator import validate_travel_meta_deterministic
+
+    assert "iata_br_em_post_internacional:GRU" in validate_travel_meta_deterministic(
+        {"is_international": True, "iata_code": "GRU"}, {}
+    )
+    assert "iata_estrangeiro_em_post_nacional:LIS" in validate_travel_meta_deterministic(
+        {"is_international": False, "iata_code": "LIS"}, {}
+    )
+    assert "official_source_nao_https" in validate_travel_meta_deterministic(
+        {}, {"official_sources": ["http://inseguro.example"]}
+    )
+    assert validate_travel_meta_deterministic(
+        {"is_international": True, "iata_code": "LIS"},
+        {"official_sources": ["https://www.wikidata.org/wiki/Q597"]},
+    ) == []
+
+
 def test_classify_category_name():
     assert classify_category_name("Melhores praias de Ubatuba", ["litoral"]) == "Praias"
     assert classify_category_name("Trilhas na Chapada dos Veadeiros", []) == "Ecoturismo"

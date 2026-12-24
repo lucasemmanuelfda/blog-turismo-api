@@ -74,6 +74,60 @@ def research_wikipedia_en(topic: str, timeout: float = 4.0) -> list[str]:
     return [line for line, _ in _research_wikipedia(topic, lang="en", timeout=timeout)]
 
 
+def research_nominatim(topic: str, timeout: float = 4.0) -> tuple[str, str, str]:
+    """Consulta coordenadas reais no OpenStreetMap Nominatim. Retorna (linha, url, 'lat,lon')."""
+    clean_topic = (topic or "").strip()
+    if not clean_topic:
+        return "", "", ""
+    q = urllib.parse.quote(clean_topic[:MAX_QUERY_LEN])
+    url = f"https://nominatim.openstreetmap.org/search?format=json&limit=1&q={q}"
+    try:
+        data = http_get_json(url, timeout=timeout)
+        if not isinstance(data, list) or not data:
+            return "", "", ""
+        hit = data[0]
+        lat = str(hit.get("lat") or "").strip()
+        lon = str(hit.get("lon") or "").strip()
+        name = str(hit.get("display_name") or clean_topic).strip()[:120]
+        if not lat or not lon:
+            return "", "", ""
+        coords = f"{float(lat):.4f},{float(lon):.4f}"
+        osm_url = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=11/{lat}/{lon}"
+        return f"- [OpenStreetMap] {name} (coords: {coords})", osm_url, coords
+    except Exception as exc:
+        logger.debug("Pesquisa Nominatim ignorada (%s): %s", topic, exc)
+        return "", "", ""
+
+
+def research_wikidata(topic: str, lang: str = "pt", timeout: float = 4.0) -> tuple[str, str]:
+    """Consulta entidade oficial no Wikidata. Retorna (linha, url)."""
+    clean_topic = (topic or "").strip()
+    if not clean_topic:
+        return "", ""
+    q = urllib.parse.quote(clean_topic[:MAX_QUERY_LEN])
+    url = (
+        f"https://www.wikidata.org/w/api.php?action=wbsearchentities"
+        f"&search={q}&language={lang}&format=json&limit=1"
+    )
+    try:
+        data = http_get_json(url, timeout=timeout)
+        hits = data.get("search") if isinstance(data, dict) else None
+        if not hits:
+            return "", ""
+        item = hits[0]
+        qid = str(item.get("id") or "").strip()
+        label = str(item.get("label") or "").strip()
+        desc = str(item.get("description") or "").strip()
+        if not qid or not label:
+            return "", ""
+        wd_url = f"https://www.wikidata.org/wiki/{qid}"
+        text = f"{label} — {desc}" if desc else label
+        return f"- [Wikidata {qid}] {text}", wd_url
+    except Exception as exc:
+        logger.debug("Pesquisa Wikidata ignorada (%s): %s", topic, exc)
+        return "", ""
+
+
 def research_pubmed(topic: str, tags: list[str] | None = None, limit: int = 2, timeout: float = 4.0) -> list[str]:
     """Busca orientações médicas no PubMed apenas para ecoturismo, trilha, altitude, mergulho ou floresta."""
     clean_topic = (topic or "").strip()
@@ -151,6 +205,16 @@ def research_with_sources(
         for line, url in wiki_en:
             _add([line])
             _add_url(url)
+
+    # 1b. Wikidata (entidade oficial) e OpenStreetMap Nominatim (coordenadas reais)
+    wd_line, wd_url = research_wikidata(topic, lang="pt", timeout=min(timeout, 3.0))
+    if wd_line:
+        _add([wd_line])
+        _add_url(wd_url)
+    osm_line, osm_url, _coords = research_nominatim(topic, timeout=min(timeout, 3.0))
+    if osm_line:
+        _add([osm_line])
+        _add_url(osm_url)
 
     # 2. PubMed (somente destinos de natureza/ecoturismo/altitude/mergulho)
     _add(research_pubmed(topic, tags=tags, limit=2, timeout=min(timeout, 4.0)))

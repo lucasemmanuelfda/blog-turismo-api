@@ -66,18 +66,33 @@ def _parse_json_str_list(raw: str | None) -> list[str]:
     return [t.strip() for t in str(raw).split(",") if t.strip()]
 
 
+def _post_state(post: models.Post) -> str:
+    raw = getattr(post, "structured_meta", None)
+    if not raw:
+        return ""
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+        return str((data or {}).get("state") or "").strip().lower()
+    except (ValueError, TypeError, AttributeError):
+        return ""
+
+
 def _post_words(post: models.Post) -> set[str]:
     source = " ".join([
         post.title or "",
         *_parse_json_str_list(post.keywords),
         *_parse_json_str_list(post.tags),
+        _post_state(post),
     ])
     return {w for w in re.findall(r"[a-z0-9\u00e0-\u00ff]+", source.lower()) if len(w) > 2}
 
 
 def _related_score(a: models.Post, b: models.Post) -> int:
-    """Quão correlacionados dois posts são: mesma categoria + palavras em comum."""
+    """Quão correlacionados dois posts são: categoria + mesmo estado/país (silo) + palavras."""
     score = 10 if (a.category_id and a.category_id == b.category_id) else 0
+    sa, sb = _post_state(a), _post_state(b)
+    if sa and sb and sa == sb:
+        score += 8
     score += len(_post_words(a) & _post_words(b))
     return score
 
@@ -102,18 +117,13 @@ def find_related_post(
     post_words = _post_words(post)
 
     def key(c: models.Post):
-        score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
-            post_words & _post_words(c)
-        )
+        score = _related_score(post, c)
         mirror = 1 if c.related_post_id == post.id else 0
         unpublished = 0 if c.status == "published" else 1
         return (-score, unpublished, mirror, c.id)
 
     for c in sorted(candidates, key=key):
-        score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
-            post_words & _post_words(c)
-        )
-        if score > 0:
+        if _related_score(post, c) > 0:
             return c
     return None
 
@@ -129,6 +139,7 @@ def backfill_related_posts(db: Session) -> int:
                     models.Post.title,
                     models.Post.keywords,
                     models.Post.tags,
+                    models.Post.structured_meta,
                     models.Post.category_id,
                     models.Post.status,
                     models.Post.related_post_id,
@@ -141,16 +152,20 @@ def backfill_related_posts(db: Session) -> int:
         return 0
     recent_pool = list(reversed(posts))
     words_map = {p.id: _post_words(p) for p in posts}
+    states_map = {p.id: _post_state(p) for p in posts}
     changed = 0
     for post in posts:
         p_words = words_map[post.id]
+        p_state = states_map[post.id]
         best: models.Post | None = None
         best_key = None
         for c in recent_pool:
             if c.id == post.id:
                 continue
-            score = (10 if (post.category_id and post.category_id == c.category_id) else 0) + len(
-                p_words & words_map[c.id]
+            score = (
+                (10 if (post.category_id and post.category_id == c.category_id) else 0)
+                + (8 if (p_state and p_state == states_map[c.id]) else 0)
+                + len(p_words & words_map[c.id])
             )
             if score <= 0:
                 continue

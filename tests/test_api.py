@@ -484,6 +484,8 @@ def test_research_returns_empty_when_no_key(mocker):
 
     mocker.patch.object(get_settings(), "news_api_key", "")
     mocker.patch("app.services.research._research_wikipedia", return_value=[])
+    mocker.patch("app.services.research.research_wikidata", return_value=("", ""))
+    mocker.patch("app.services.research.research_nominatim", return_value=("", "", ""))
     mocker.patch("app.services.research.research_pubmed", return_value=[])
     assert research("bonito") == ""
 

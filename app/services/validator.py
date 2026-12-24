@@ -97,6 +97,49 @@ REQUIRED_STRUCTURED_FIELDS: tuple[str, ...] = (
 )
 
 
+BR_IATA_CODES: frozenset[str] = frozenset({
+    "GRU", "CGH", "VCP", "GIG", "SDU", "BSB", "CNF", "SSA", "REC", "FOR",
+    "MCZ", "NAT", "JPA", "AJU", "SLZ", "THE", "BEL", "MAO", "CWB", "POA",
+    "FLN", "VIX", "GYN", "CGB", "CGR", "IGU", "BPS", "IOS", "FEN", "NVT",
+    "JOI", "LDB", "MGF", "XAP", "PMW", "PVH", "RBR", "BVB", "MCP", "STM",
+    "JDO", "PNZ", "PHB",
+})
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except ValueError:
+            return {}
+    return {}
+
+
+def validate_travel_meta_deterministic(travel_raw: Any, structured_raw: Any) -> list[str]:
+    """Checagens determinísticas estilo TREK: coerência IATA x escopo e fontes oficiais."""
+    issues: list[str] = []
+    tm = _parse_json_dict(travel_raw)
+    sm = _parse_json_dict(structured_raw)
+    iata = str(tm.get("iata_code") or "").strip().upper()
+    is_intl = bool(tm.get("is_international"))
+    if iata:
+        if len(iata) != 3 or not iata.isalpha():
+            issues.append(f"iata_invalido:{iata}")
+        elif is_intl and iata in BR_IATA_CODES:
+            issues.append(f"iata_br_em_post_internacional:{iata}")
+        elif (not is_intl) and iata not in BR_IATA_CODES:
+            issues.append(f"iata_estrangeiro_em_post_nacional:{iata}")
+    sources = sm.get("official_sources")
+    if isinstance(sources, list):
+        bad_sources = [s for s in sources if s and not str(s).strip().startswith("https://")]
+        if bad_sources:
+            issues.append("official_source_nao_https")
+    return issues
+
+
 def missing_structured_fields(raw: Any) -> list[str]:
     """Lista campos estruturados ausentes para gerar TODOs sem inventar dados."""
     if isinstance(raw, str):
@@ -315,6 +358,12 @@ def validate_post(post: Any, *, check_links: bool = False) -> dict[str, Any]:
         missing_meta = missing_structured_fields(structured_raw)
         if missing_meta:
             issues["missing_structured_todos"] = missing_meta
+
+    travel_raw = getattr(post, "travel_meta", None)
+    if travel_raw is not None or structured_raw is not None:
+        det_issues = validate_travel_meta_deterministic(travel_raw, structured_raw)
+        if det_issues:
+            issues["deterministic_meta"] = det_issues
 
     non_empty = {k: v for k, v in issues.items() if v}
     return {
