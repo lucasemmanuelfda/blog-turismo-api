@@ -1,3 +1,4 @@
+import json
 import logging
 import re
 import unicodedata
@@ -138,6 +139,20 @@ def _to_post(
     return post
 
 
+
+def _registrar_geracao(db: Session, ok: bool, detalhe: str) -> None:
+    """Guarda o resultado da última geração para o /health/blog mostrar."""
+    valor = json.dumps(
+        {"ok": ok, "em": utcnow().isoformat(), "detalhe": detalhe[:300]},
+        ensure_ascii=False,
+    )
+    registro = db.get(models.AppSetting, "last_generation")
+    if registro is None:
+        db.add(models.AppSetting(key="last_generation", value=valor))
+    else:
+        registro.value = valor
+    db.commit()
+
 @router.post("/post", response_model=schemas.GenerateResponse, status_code=status.HTTP_201_CREATED)
 def generate_post(
     request: schemas.GenerateRequest,
@@ -253,12 +268,15 @@ def generate_hourly(
         if publish:
             post = crud.publish_post(db, post.id) or post
         mark_topic_generated(db, item.id, post.id)
+        _registrar_geracao(db, True, f"post publicado: {post.slug}")
         return schemas.PostRead.model_validate(post)
-    except HTTPException:
+    except HTTPException as exc:
+        _registrar_geracao(db, False, str(exc.detail))
         raise
     except Exception as exc:
         # Falha transitória (ex.: 429 da IA) não pode aposentar o tema:
         # ele fica pendente e a próxima janela tenta de novo.
+        _registrar_geracao(db, False, f"{item.topic}: {exc}")
         logger.warning("Falha na geração horária para '%s': %s", item.topic, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
