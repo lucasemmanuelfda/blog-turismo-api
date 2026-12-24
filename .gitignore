@@ -1,10 +1,9 @@
-.venv/
-__pycache__/
-*.pyc
+target/
 .env
 blog.db
+blog.db-*
 *.db
-.pytest_cache/test_memory.json
+*.db-*
 test_memory.json
 trends-cache.json
 blog-memory.json

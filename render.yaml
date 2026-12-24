@@ -1,10 +1,10 @@
 services:
   - type: web
     name: blog-turismo-api
-    runtime: python
+    runtime: rust
     plan: free
-    buildCommand: pip install --upgrade pip && pip install -r requirements.txt
-    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    buildCommand: cargo build --release --locked -j 2
+    startCommand: ./target/release/blog-turismo-api serve
     healthCheckPath: /health
     envVars:
       - key: ENVIRONMENT

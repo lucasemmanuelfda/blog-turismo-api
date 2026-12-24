@@ -14,32 +14,106 @@ concurrency:
 
 jobs:
   backend-test:
-    name: Backend Testes (Python)
+    name: Backend Testes (Rust + Postgres 17)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: blog_turismo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d blog_turismo_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Configurar Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: Configurar Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: "3.12"
-          cache: "pip"
+          components: clippy
 
-      - name: Instalar dependencias
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Executar Clippy
         run: |
           set -euo pipefail
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest pytest-mock
+          cargo clippy --all-targets -- -D warnings
 
-      - name: Executar testes de backend
+      - name: Executar testes de backend (SQLite + PostgreSQL 17)
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:postgres@127.0.0.1:5432/blog_turismo_test?pgbouncer=true
         run: |
           set -euo pipefail
-          PYTHONPATH=. pytest tests -v
+          cargo test --all-targets
+
+  docker-test:
+    name: Docker Build & Distroless Healthcheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: blog_turismo_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d blog_turismo_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build imagem Distroless (cargo-chef)
+        run: |
+          set -euo pipefail
+          docker build -t blog-turismo-api:ci .
+
+      - name: Subir container e validar healthcheck + fail-closed
+        run: |
+          set -euo pipefail
+          docker run -d --name api-ci --network host \
+            -e ENVIRONMENT=production \
+            -e ADMIN_KEY=ci-secret-key-12345 \
+            -e DATABASE_URL=postgresql://postgres:postgres@127.0.0.1:5432/blog_turismo_test \
+            blog-turismo-api:ci
+          trap 'docker logs api-ci || true; docker rm -f api-ci || true' EXIT
+
+          for i in $(seq 1 30); do
+            status=$(docker inspect --format='{{.State.Health.Status}}' api-ci 2>/dev/null || echo "starting")
+            echo "[$i/30] Container health: $status"
+            if [ "$status" = "healthy" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          [ "$(docker inspect --format='{{.State.Health.Status}}' api-ci)" = "healthy" ]
+          curl -fsS http://127.0.0.1:8000/ | grep -q '"runtime":"rust"'
+          curl -fsS http://127.0.0.1:8000/health/ready | grep -q '"status":"ready"'
+          code=$(curl -sS -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8000/categories \
+            -H "Content-Type: application/json" -d '{"name":"Teste"}')
+          echo "Unauthenticated POST /categories -> HTTP $code"
+          [ "$code" = "401" ]
 
   worker-test:
     name: Worker SSR Testes (Node.js)

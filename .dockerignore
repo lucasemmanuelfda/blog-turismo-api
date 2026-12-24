@@ -3,14 +3,10 @@
 .agents
 .env
 .env.*
+target
 *.db
 *.db-*
 *.tmp
-__pycache__
-*.py[cod]
-.pytest_cache
-.venv
-venv
 tests
 worker
 scripts

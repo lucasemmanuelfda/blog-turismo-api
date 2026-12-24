@@ -1,28 +1,21 @@
-# Script de configuração inicial do ambiente Blog Turismo
+﻿# Script de configuração inicial do ambiente Blog Turismo (Rust)
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== CONFIGURACAO DO BLOG TURISMO ===" -ForegroundColor Cyan
+Write-Host "=== CONFIGURACAO DO BLOG TURISMO (RUST) ===" -ForegroundColor Cyan
 
-# 1. Verifica ambiente virtual
-if (-not (Test-Path ".venv")) {
-    Write-Host "Criando ambiente virtual Python..."
-    python -m venv .venv
+# 1. Verifica Cargo / Rust
+if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+    throw "cargo nao encontrado no PATH. Instale via https://rustup.rs/ (target stable-x86_64-pc-windows-gnu)."
 }
 
-# 2. Instala dependencias
-Write-Host "Instalando dependencias Python..."
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\pip.exe install -r requirements.txt pytest pytest-mock httpx
-
-# 3. Cria arquivo .env se nao existir
+# 2. Cria arquivo .env se nao existir
 if (-not (Test-Path ".env")) {
     Write-Host "Criando .env a partir de .env.example..."
     Copy-Item ".env.example" ".env"
 }
 
-# 4. Inicializa o banco de dados e sementes
-Write-Host "Inicializando banco e categorias padrao..."
-$env:PYTHONPATH = "."
-.\.venv\Scripts\python.exe -m app.cli seed
+# 3. Compila dependencias e inicializa o banco com sementes
+Write-Host "Compilando e inicializando banco e categorias padrao..."
+cargo run -- seed
 
 Write-Host "`n[OK] Setup concluido com sucesso! Para iniciar o servidor, execute: .\scripts\dev.ps1" -ForegroundColor Green
