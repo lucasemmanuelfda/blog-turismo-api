@@ -18,7 +18,6 @@ from app.services.ai import (
     record_reflexion_feedback,
 )
 from app.services.destinations import (
-    mark_topic_failed,
     mark_topic_generated,
     pick_next_topic,
     seed_topic_queue,
@@ -228,7 +227,10 @@ def generate_hourly(
         seed_topic_queue(db)
         item = pick_next_topic(db, cannibal_check=find_cannibalizing_post)
     if item is None:
-        return {"status": "skipped", "reason": "queue_empty"}
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Fila de temas vazia: nenhum tema pendente para gerar.",
+        )
 
     try:
         tmeta = {
@@ -243,14 +245,20 @@ def generate_hourly(
             travel_meta_override=tmeta,
         )
         if is_fallback_content(post.content or ""):
-            mark_topic_failed(db, item.id)
-            return schemas.PostRead.model_validate(post)
+            # Tema continua pendente para tentar de novo na próxima janela.
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="IA caiu no conteúdo genérico (fallback); tema mantido na fila.",
+            )
         if publish:
             post = crud.publish_post(db, post.id) or post
         mark_topic_generated(db, item.id, post.id)
         return schemas.PostRead.model_validate(post)
+    except HTTPException:
+        raise
     except Exception as exc:
-        mark_topic_failed(db, item.id)
+        # Falha transitória (ex.: 429 da IA) não pode aposentar o tema:
+        # ele fica pendente e a próxima janela tenta de novo.
         logger.warning("Falha na geração horária para '%s': %s", item.topic, exc)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
