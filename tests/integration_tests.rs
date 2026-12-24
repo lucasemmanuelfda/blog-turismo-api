@@ -1,0 +1,935 @@
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+
+use axum::{
+    body::Body,
+    http::{header, Request, StatusCode},
+    routing::{get, post},
+    Json, Router,
+};
+use chrono::Duration;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use blog_turismo_api::{
+    auth::constant_time_eq_secret,
+    cli::{cmd_seed, cmd_stats},
+    config::Settings,
+    crud,
+    db,
+    routes::build_router,
+    schemas::{PostCreate, PostRead, PostStatus, StructuredMeta, TravelMeta},
+    services::{
+        ai::{
+            check_quality_gate, contextual_kit, ensure_quality_gate, get_reflexion_rules,
+            is_fallback_content, record_reflexion_feedback, AiService,
+        },
+        cannibalization::find_cannibalizing_post,
+        destinations::{seed_topic_queue, GLOBAL_DESTINATIONS},
+        google_indexing::parse_sitemap_locs,
+        images::{add_attribution, extract_clean_keyword, insert_images, is_valid_travel_photo},
+        memory::{self, MemoryData, MemoryTitle, MemoryTopicSlot, MAX_TOPICS_KEPT},
+        research::{is_ecotourism_topic, research_with_sources, ResearchEndpoints},
+        slug::{slugify, unique_slug},
+        trends::{dedupe, get_seasonal_topics, parse_trends_rss, purge_old_entries},
+        validator::{
+            autofix_content, classify_category_name, missing_structured_fields, validate_post,
+            validate_travel_meta_deterministic, BLOCKED_AFFILIATE_DOMAINS,
+        },
+    },
+    state::AppState,
+    timeutil::utcnow,
+};
+
+async fn test_app(mut settings: Settings) -> (Router, AppState) {
+    settings.database_url = "sqlite::memory:".to_string();
+    settings.validate_images = false;
+    let pool = db::connect(&settings.database_url).await.expect("connect");
+    db::migrate(&pool).await.expect("migrate");
+    let state = AppState::new(pool, settings);
+    let app = build_router(state.clone());
+    (app, state)
+}
+
+fn default_settings() -> Settings {
+    Settings {
+        environment: "test".to_string(),
+        admin_key: "teste123".to_string(),
+        memory_file: String::new(),
+        topics_cache_file: String::new(),
+        daily_topics: "Destino A,Destino B".to_string(),
+        validate_images: false,
+        ..Settings::default()
+    }
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    auth: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, axum::http::HeaderMap, String) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = auth {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(json_val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json_val.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, headers, String::from_utf8_lossy(&bytes).to_string())
+}
+
+async fn spawn_mock_server(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn health_and_head_endpoints() {
+    let (app, _state) = test_app(default_settings()).await;
+
+    let (st, _, body) = send(&app, "GET", "/health", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"status": "ok"}));
+
+    let (st_head, _, _) = send(&app, "HEAD", "/health", None, None).await;
+    assert_eq!(st_head, StatusCode::OK);
+
+    let (st_root, _, _) = send(&app, "HEAD", "/", None, None).await;
+    assert_eq!(st_root, StatusCode::OK);
+
+    let (st_ready, _, ready_body) = send(&app, "GET", "/health/ready", None, None).await;
+    assert_eq!(st_ready, StatusCode::OK);
+    let rj: Value = serde_json::from_str(&ready_body).unwrap();
+    assert_eq!(rj["status"], "ready");
+    assert_eq!(rj["database"], "connected");
+    assert!(rj["latency_ms"].is_number());
+    assert!(rj["version"].is_string());
+
+    let (st_blog, _, blog_body) = send(&app, "GET", "/health/blog", None, None).await;
+    assert_eq!(st_blog, StatusCode::OK);
+    let bj: Value = serde_json::from_str(&blog_body).unwrap();
+    assert_eq!(bj["status"], "problema");
+    assert_eq!(bj["ia_configurada"], false);
+    assert!(bj["problemas"].as_array().unwrap().len() >= 2);
+}
+
+#[tokio::test]
+async fn auth_fail_closed_and_removed_routes() {
+    assert!(constant_time_eq_secret("abc123", "abc123"));
+    assert!(!constant_time_eq_secret("abc123", "abc124"));
+    assert!(!constant_time_eq_secret("short", "much-longer-secret"));
+
+    let mut prod = default_settings();
+    prod.environment = "production".to_string();
+    prod.admin_key = String::new();
+    let (prod_app, _) = test_app(prod).await;
+    let (st, _, _) = send(
+        &prod_app,
+        "POST",
+        "/categories",
+        Some("anything"),
+        Some(json!({"name": "Roteiros"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (app, _) = test_app(default_settings()).await;
+    assert_eq!(
+        send(&app, "POST", "/auth/login", None, Some(json!({"password": "x"}))).await.0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/newsletter/subscribe",
+            None,
+            Some(json!({"email": "a@b.com", "consent_lgpd": true}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(&app, "GET", "/posts?status=draft", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn full_crud_double_option_patch_redirects_and_category_object() {
+    let (app, state) = test_app(default_settings()).await;
+
+    // 1. Create category
+    let (st, _, body) = send(
+        &app,
+        "POST",
+        "/categories",
+        Some("teste123"),
+        Some(json!({"name": "Roteiros", "description": "Roteiros de viagem"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let cat: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cat["slug"], "roteiros");
+    let cat_id = cat["id"].as_i64().unwrap() as i32;
+
+    // 2. Create draft post with cover_image and scheduled_at
+    let (st, _, body) = send(
+        &app,
+        "POST",
+        "/posts",
+        Some("teste123"),
+        Some(json!({
+            "title": "Roteiro de 3 dias em Gramado",
+            "summary": "O que fazer e onde comer",
+            "content": "# Gramado\n\nConteúdo completo.",
+            "cover_image": "https://thumb.wikimedia.org/gramado.jpg",
+            "status": "scheduled",
+            "scheduled_at": "2020-01-01T00:00:00",
+            "category_id": cat_id,
+            "keywords": ["gramado", "roteiro"],
+            "tags": ["sul", "Serra Gaúcha"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let post: Value = serde_json::from_str(&body).unwrap();
+    let pid = post["id"].as_i64().unwrap() as i32;
+    assert_eq!(post["slug"], "roteiro-de-3-dias-em-gramado");
+    // Contract fix: PostRead now includes nested category object for Worker SSR badges!
+    assert_eq!(post["category"]["name"], "Roteiros");
+    assert_eq!(post["category"]["slug"], "roteiros");
+
+    // Non-published post hidden from anonymous caller
+    assert_eq!(send(&app, "GET", &format!("/posts/{pid}"), None, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        send(&app, "GET", &format!("/posts/{pid}"), Some("teste123"), None).await.0,
+        StatusCode::OK
+    );
+
+    // 3. Double-option PATCH: first omit both cover_image & scheduled_at (both preserved)
+    let (st, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/posts/{pid}"),
+        Some("teste123"),
+        Some(json!({ "summary": "Resumo atualizado" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let patched_omit: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched_omit["summary"], "Resumo atualizado");
+    assert_eq!(patched_omit["cover_image"], "https://thumb.wikimedia.org/gramado.jpg");
+    assert!(!patched_omit["scheduled_at"].is_null(), "omitted scheduled_at must be preserved");
+
+    // Explicitly clear scheduled_at with null while omitting cover_image (cover_image preserved)
+    let (st, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/posts/{pid}"),
+        Some("teste123"),
+        Some(json!({ "scheduled_at": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let patched: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(patched["cover_image"], "https://thumb.wikimedia.org/gramado.jpg");
+    assert!(patched["scheduled_at"].is_null());
+
+    // Clear cover_image explicitly with null
+    let (st, _, body) = send(
+        &app,
+        "PATCH",
+        &format!("/posts/{pid}"),
+        Some("teste123"),
+        Some(json!({ "cover_image": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let patched2: Value = serde_json::from_str(&body).unwrap();
+    assert!(patched2["cover_image"].is_null());
+
+    // 4. Publish post & rename slug -> creates redirect with X-Canonical-Slug
+    let (st, _, body) = send(
+        &app,
+        "POST",
+        &format!("/posts/{pid}/publish"),
+        Some("teste123"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["status"], "published");
+
+    let (st, _, _) = send(
+        &app,
+        "PATCH",
+        &format!("/posts/{pid}"),
+        Some("teste123"),
+        Some(json!({ "slug": "gramado-3-dias-novo" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, headers, redir_body) = send(
+        &app,
+        "GET",
+        "/posts/roteiro-de-3-dias-em-gramado",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        headers.get("x-canonical-slug").unwrap().to_str().unwrap(),
+        "gramado-3-dias-novo"
+    );
+    assert_eq!(serde_json::from_str::<Value>(&redir_body).unwrap()["id"], pid);
+
+    // 5. Compact, normalized tag filter, and q search
+    let (st, _, body) = send(
+        &app,
+        "GET",
+        "/posts?status=published&tag=serra-gaucha&q=gramado&compact=true",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let list: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["content"], "");
+    assert_eq!(list[0]["category"]["name"], "Roteiros");
+
+    // 6. Cleanup stale drafts & orphaned redirects
+    let old_draft = crud::create_post(
+        &state.db,
+        &PostCreate {
+            title: "Rascunho Antigo".into(),
+            summary: String::new(),
+            content: "c".into(),
+            cover_image: None,
+            status: PostStatus::Draft,
+            scheduled_at: None,
+            keywords: vec![],
+            tags: vec![],
+            kit_recommendations: vec![],
+            travel_meta: TravelMeta::default(),
+            structured_meta: StructuredMeta::default(),
+            meta_title: String::new(),
+            meta_description: String::new(),
+            category_id: None,
+            related_post_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    crud::set_post_created_at(&state.db, old_draft.id, utcnow() - Duration::days(45))
+        .await
+        .unwrap();
+    let (st, _, body) = send(&app, "POST", "/posts/cleanup?days=30", Some("teste123"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let cl: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cl["stale_drafts"], 1);
+
+    // 7. Delete post
+    assert_eq!(
+        send(&app, "DELETE", &format!("/posts/{pid}"), Some("teste123"), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[tokio::test]
+async fn validator_autofix_idempotency_and_meta_rules() {
+    let raw = "# Roteiro em Ubatuba\n\n\
+---\n\n\
+## Roteiro\n\n\
+| Dia | Passeio |\n\
+| :--- | :--- |\n\
+| Dia 1 | Praia do Felix |\n\
+![1280px-felix.jpg](https://thumb.wikimedia.org/wikipedia/commons/thumb/a/a1/Felix.jpg/1280px-Felix.jpg)\n\
+| Dia 2 | Ilha Anchieta |\n\n\
+Texto com **negrito aberto\n\
+Reserve em [Booking](https://www.booking.com/city/br/ubatuba.html) e veja [busca](https://www.google.com/search?q=ubatuba).\n\
+Texto gerado automaticamente.\n";
+
+    let fake_post = PostRead {
+        id: 1,
+        title: "Roteiro em Ubatuba".into(),
+        slug: "ubatuba-teste".into(),
+        summary: String::new(),
+        content: raw.into(),
+        cover_image: Some("https://picsum.photos/seed/ubatuba/1200/600".into()),
+        image_prompt: None,
+        status: PostStatus::Published,
+        scheduled_at: None,
+        published_at: None,
+        keywords: vec![],
+        tags: vec![],
+        kit_recommendations: vec![],
+        travel_meta: TravelMeta {
+            is_international: true,
+            iata_code: "GRU".into(),
+            ..Default::default()
+        },
+        structured_meta: StructuredMeta {
+            destination: "Ubatuba".into(),
+            state: "SP".into(),
+            budget_estimate: "R$ 300/dia".into(),
+            official_sources: vec!["http://inseguro.example".into()],
+            ..Default::default()
+        },
+        meta_title: String::new(),
+        meta_description: String::new(),
+        is_ai_generated: false,
+        created_at: utcnow(),
+        updated_at: utcnow(),
+        category_id: None,
+        category: None,
+        related_post: None,
+    };
+
+    let res = validate_post(&fake_post, false, None).await;
+    assert!(!res.valid);
+    for key in [
+        "broken_table",
+        "raw_markdown",
+        "multiple_h1",
+        "image_issues",
+        "blocked_affiliate",
+        "generic_search_link",
+        "fallback_content",
+        "missing_category",
+        "missing_structured_todos",
+        "deterministic_meta",
+    ] {
+        assert!(res.issues.contains_key(key), "missing issue {key}: {:?}", res.issues);
+    }
+
+    // All 33 blocked domains flagged
+    for &domain in BLOCKED_AFFILIATE_DOMAINS {
+        let mut p = fake_post.clone();
+        p.content = format!("Confira [oferta](https://www.{domain}/test).");
+        let r = validate_post(&p, false, None).await;
+        assert!(r.issues.contains_key("blocked_affiliate"), "domain not blocked: {domain}");
+    }
+
+    // Allowed affiliate NOT flagged
+    let mut allowed_post = fake_post.clone();
+    allowed_post.content = "Oferta em [parceiro](https://www.klook.com/tour).".into();
+    assert!(!validate_post(&allowed_post, false, None).await.issues.contains_key("blocked_affiliate"));
+
+    // Autofix & strict idempotency
+    let (fixed1, actions1) = autofix_content(raw, "Roteiro em Ubatuba");
+    assert!(!actions1.is_empty());
+    assert!(!fixed1.contains("# Roteiro em Ubatuba"));
+    assert!(!fixed1.contains("booking.com"));
+    assert!(fixed1.contains("![Foto ilustrativa de Roteiro em Ubatuba]"));
+    assert!(fixed1.contains("commons.wikimedia.org"));
+    assert!(fixed1.contains("| Dia 1 | Praia do Felix |\n| Dia 2 | Ilha Anchieta |"));
+
+    let (fixed2, actions2) = autofix_content(&fixed1, "Roteiro em Ubatuba");
+    assert_eq!(fixed2, fixed1);
+    assert!(actions2.is_empty());
+
+    // Truncation guard (>15% shrink aborts)
+    let long_body = format!(
+        "{}https://www.booking.com/{}",
+        "Conteúdo válido sobre o destino. ".repeat(20),
+        "x".repeat(200)
+    );
+    let (guarded, guard_actions) = autofix_content(&long_body, "Destino");
+    assert_eq!(guarded, long_body);
+    assert!(guard_actions.is_empty());
+
+    // Deterministic helpers
+    assert!(validate_travel_meta_deterministic(&json!({"is_international": false, "iata_code": "LIS"}), &json!({})).contains(&"iata_estrangeiro_em_post_nacional:LIS".to_string()));
+    assert!(missing_structured_fields(&json!({"destination": "A"})).contains(&"best_season".to_string()));
+    assert_eq!(classify_category_name("Melhores praias de Ubatuba", &["litoral".into()]), "Praias");
+    assert_eq!(classify_category_name("Trilhas na Chapada", &[]), "Ecoturismo");
+    assert_eq!(classify_category_name("Onde comer em Gramado", &[]), "Gastronomia");
+    assert_eq!(classify_category_name("Como economizar no aeroporto", &[]), "Dicas Praticas");
+    assert_eq!(classify_category_name("3 dias em Ouro Preto", &[]), "Roteiros");
+}
+
+#[tokio::test]
+async fn self_audit_endpoint_and_relink_and_publish_due() {
+    let (app, state) = test_app(default_settings()).await;
+    let p = crud::create_post(
+        &state.db,
+        &PostCreate {
+            title: "Roteiro de Praias em Maceió".into(),
+            summary: "Resumo".into(),
+            content: "# Roteiro de Praias em Maceió\n\n---\n\nTexto útil sobre praias.".into(),
+            cover_image: Some("https://thumb.wikimedia.org/maceio.jpg".into()),
+            status: PostStatus::Published,
+            scheduled_at: None,
+            keywords: vec!["maceio".into()],
+            tags: vec!["Maceió".into(), "Praias".into()],
+            kit_recommendations: vec![],
+            travel_meta: TravelMeta::default(),
+            structured_meta: StructuredMeta::default(),
+            meta_title: String::new(),
+            meta_description: String::new(),
+            category_id: None,
+            related_post_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (st, _, body) = send(
+        &app,
+        "POST",
+        "/posts/self-audit?fix=true",
+        Some("teste123"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let rep: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(rep["fixed_categories"], 1);
+    assert_eq!(rep["fixed_content"], 1);
+
+    let updated = crud::get_post(&state.db, p.id).await.unwrap().unwrap();
+    assert!(updated.category_id.is_some());
+    assert!(!updated.content.contains("# Roteiro de Praias em Maceió"));
+}
+
+#[tokio::test]
+async fn ai_cascade_fallback_think_strip_and_hourly_preserves_queue_on_fallback() {
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let p_cnt = primary_calls.clone();
+    let f_cnt = fallback_calls.clone();
+
+    let mock_router = Router::new()
+        .route(
+            "/primary/chat/completions",
+            post(move || {
+                let c = p_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})))
+                }
+            }),
+        )
+        .route(
+            "/fallback/chat/completions",
+            post(move || {
+                let c = f_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let content = format!(
+                        "<think>raciocinio interno</think>```json\n{}\n```",
+                        json!({
+                            "title": "Guia Completo de Lisboa.",
+                            "meta_title": "Guia Lisboa",
+                            "meta_description": "desc",
+                            "summary": "Resumo prático de Lisboa.",
+                            "content": format!("## O que fazer\n\n{}", "Lisboa tem bairros históricos e mirantes incríveis. ".repeat(20)),
+                            "keywords": ["lisboa", "portugal"],
+                            "tags": ["lisboa", "europa"],
+                            "facts": {"melhor_epoca": "primavera"}
+                        })
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json!({
+                            "choices": [{"finish_reason": "stop", "message": {"content": content}}]
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/fallback-generic/chat/completions",
+            post(|| async {
+                let content = json!({
+                    "title": "Fallback Ruim",
+                    "content": "curto"
+                })
+                .to_string();
+                (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{"finish_reason": "stop", "message": {"content": content}}]
+                    })),
+                )
+            }),
+        )
+        .route("/empty", get(|| async { (StatusCode::NOT_FOUND, "") }));
+
+    let base = spawn_mock_server(mock_router).await;
+    let mut settings = default_settings();
+    settings.ai_base_url = format!("{base}/primary");
+    settings.ai_api_key = "k".into();
+    settings.ai_model = "m".into();
+    settings.ai_fallback_base_url = format!("{base}/fallback");
+    settings.ai_fallback_api_key = "fbk".into();
+    settings.ai_fallback_model = "fbm".into();
+
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let http = reqwest::Client::new();
+    let ai = AiService::from_settings(http.clone(), &settings)
+        .with_retry_delay_ms(0)
+        .with_research_endpoints(ResearchEndpoints {
+            wiki_pt_base: format!("{base}/empty"),
+            wiki_en_base: format!("{base}/empty"),
+            wikidata_base: format!("{base}/empty"),
+            nominatim_base: format!("{base}/empty"),
+            pubmed_base: format!("{base}/empty"),
+            news_api_base: format!("{base}/empty"),
+        });
+
+    let state = AppState::new(pool.clone(), settings.clone()).with_ai(ai);
+    let app = build_router(state.clone());
+
+    // 1. POST /generate/hourly cascades from failing primary to fallback & seeds 99 destinations
+    let (st, _, body) = send(
+        &app,
+        "POST",
+        "/generate/hourly?publish=true",
+        Some("teste123"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let generated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(generated["title"], "Guia Completo de Lisboa");
+    assert_eq!(generated["status"], "published");
+    assert_eq!(generated["is_ai_generated"], true);
+    assert!(generated["content"].as_str().unwrap().contains("Perguntas Frequentes"));
+    assert!(primary_calls.load(Ordering::SeqCst) >= 1);
+    assert!(fallback_calls.load(Ordering::SeqCst) >= 1);
+
+    // 2. Cannibalization returns 409; force=true overrides to 201
+    let (st_409, _, _) = send(
+        &app,
+        "POST",
+        "/generate/post",
+        Some("teste123"),
+        Some(json!({"topic": "Guia de Lisboa Portugal"})),
+    )
+    .await;
+    assert_eq!(st_409, StatusCode::CONFLICT);
+
+    let (st_201, _, _) = send(
+        &app,
+        "POST",
+        "/generate/post?force=true",
+        Some("teste123"),
+        Some(json!({"topic": "Guia de Lisboa Portugal"})),
+    )
+    .await;
+    assert_eq!(st_201, StatusCode::CREATED);
+
+    // 3. Fallback generic content on /generate/hourly deletes dead draft and keeps topic pending
+    let mut bad_settings = default_settings();
+    bad_settings.ai_base_url = format!("{base}/fallback-generic");
+    bad_settings.ai_api_key = "k".into();
+    bad_settings.ai_model = "m".into();
+    let bad_ai = AiService::from_settings(http, &bad_settings)
+        .with_retry_delay_ms(0)
+        .with_research_endpoints(ResearchEndpoints {
+            wiki_pt_base: format!("{base}/empty"),
+            wiki_en_base: format!("{base}/empty"),
+            wikidata_base: format!("{base}/empty"),
+            nominatim_base: format!("{base}/empty"),
+            pubmed_base: format!("{base}/empty"),
+            news_api_base: format!("{base}/empty"),
+        });
+    let before_posts = crud::count_total_posts(&state.db).await.unwrap();
+    let bad_app = build_router(state.clone().with_ai(bad_ai));
+    let (st_fb, _, _) = send(
+        &bad_app,
+        "POST",
+        "/generate/hourly?publish=true",
+        Some("teste123"),
+        None,
+    )
+    .await;
+    assert_eq!(st_fb, StatusCode::BAD_GATEWAY);
+    let after_posts = crud::count_total_posts(&state.db).await.unwrap();
+    assert_eq!(before_posts, after_posts, "fallback draft must be cleaned up");
+    let queue_counts = crud::count_queue_by_status(&state.db).await.unwrap();
+    assert_eq!(queue_counts.get("generated").copied().unwrap_or(0), 1);
+}
+
+#[tokio::test]
+async fn research_images_trends_memory_slug_and_cli_helpers() {
+    // Slug boundaries
+    assert_eq!(slugify("Serra Gaúcha", 200), "serra-gaucha");
+    assert_eq!(slugify("Roteiro -- de_3 dias", 200), "roteiro-de-3-dias");
+    assert_eq!(slugify(&"a".repeat(300), 200).len(), 200);
+    assert_eq!(unique_slug("praia", &["praia".into(), "praia-2".into()]), "praia-3");
+
+    // Quality gate & fallback detection & contextual kits
+    let incomplete = "# Destino\n\nTexto simples.";
+    assert!(!check_quality_gate(incomplete).valid);
+    let augmented = ensure_quality_gate(incomplete, "Paraty");
+    assert!(check_quality_gate(&augmented).valid);
+    assert!(is_fallback_content("Texto gerado automaticamente sobre o local."));
+    assert_eq!(contextual_kit("Praia de Jericoacoara", &["litoral".into()]).len(), 3);
+    assert_eq!(contextual_kit("Trilha na Chapada", &["ecoturismo".into()]).len(), 3);
+    assert_eq!(contextual_kit("Inverno em Gramado", &[]).len(), 3);
+    assert_eq!(contextual_kit("Museus de SP", &[]).len(), 3);
+
+    // Image validation & safe insertion
+    assert!(!is_valid_travel_photo("File:Map.tif", "image/tiff", "https://x/lossy-page1.tif.jpg", Some(1200), Some(800)));
+    assert!(!is_valid_travel_photo("File:Small.jpg", "image/jpeg", "https://x/s.jpg", Some(600), Some(400)));
+    assert!(!is_valid_travel_photo("File:Port.jpg", "image/jpeg", "https://x/p.jpg", Some(800), Some(1200)));
+    assert!(is_valid_travel_photo("File:Praia.jpg", "image/jpeg", "https://x/Praia.jpg", Some(1600), Some(900)));
+    assert_eq!(extract_clean_keyword("Roteiro em Bonito MS", &[]), "bonito");
+
+    let md = "Intro.\n\n| Dia | Atividade |\n| :--- | :--- |\n| Dia 1 | Praia |\n| Dia 2 | Trilha |\n\nFim.";
+    let (with_imgs, cover) = insert_images(md, &["https://thumb.wikimedia.org/a.jpg".into()], "Paraty");
+    assert_eq!(cover, "https://thumb.wikimedia.org/a.jpg");
+    assert!(with_imgs.contains("| Dia 1 | Praia |\n| Dia 2 | Trilha |"));
+    assert!(add_attribution("x", &["https://thumb.wikimedia.org/a.jpg".into()]).contains("commons.wikimedia.org"));
+    assert!(!add_attribution("x", &["https://picsum.photos/a.jpg".into()]).contains("Wikimedia Commons"));
+
+    // Trends RSS, dedupe, seasonal, purge, and sitemap XML
+    assert_eq!(dedupe(&["Roteiro em Bonito".into(), "roteiro em bonito".into()], 4).len(), 1);
+    assert!(!get_seasonal_topics(1).is_empty());
+    assert!(!get_seasonal_topics(5).is_empty());
+    assert!(!get_seasonal_topics(7).is_empty());
+    assert!(!get_seasonal_topics(10).is_empty());
+    let rss = "<rss><channel><item><title>Bonito MS</title></item><item><title>Gramado</title></item></channel></rss>";
+    assert_eq!(parse_trends_rss(rss), vec!["Bonito MS", "Gramado"]);
+    let mut cache = std::collections::BTreeMap::new();
+    let today = chrono::Utc::now().date_naive();
+    cache.insert((today - Duration::days(10)).format("%Y-%m-%d").to_string(), vec!["old".into()]);
+    cache.insert(today.format("%Y-%m-%d").to_string(), vec!["new".into()]);
+    purge_old_entries(&mut cache, today);
+    assert_eq!(cache.len(), 1);
+    let sitemap = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/</loc></url></urlset>"#;
+    assert_eq!(parse_sitemap_locs(sitemap), vec!["https://example.com/"]);
+
+    // Memory purge & DB persistence + Reflexion + CLI seed/stats
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let mut mem = MemoryData::default();
+    for i in 0..35 {
+        mem.topics.insert(
+            format!("topico {i}"),
+            MemoryTopicSlot {
+                titles: vec![MemoryTitle {
+                    title: format!("T{i}"),
+                    slug: format!("s{i}"),
+                    when: format!("2026-01-{:02}T10:00:00", (i % 28) + 1),
+                }],
+                facts: vec![],
+                category: None,
+            },
+        );
+    }
+    memory::purge_old_topics(&mut mem);
+    assert_eq!(mem.topics.len(), MAX_TOPICS_KEPT);
+
+    let rules = record_reflexion_feedback(&pool, &["Evitar clichês".into(), "Incluir aeroporto".into()]).await;
+    assert!(rules.contains(&"Evitar clichês".to_string()));
+    assert_eq!(get_reflexion_rules(&pool).await.len(), 2);
+
+    let added = seed_topic_queue(&pool).await.unwrap();
+    assert_eq!(added as usize, GLOBAL_DESTINATIONS.len());
+    assert_eq!(seed_topic_queue(&pool).await.unwrap(), 0, "idempotent seed");
+
+    let seed_out = cmd_seed(&pool).await.unwrap();
+    assert!(seed_out.contains("Roteiros"));
+    let stats_out = cmd_stats(&pool).await.unwrap();
+    assert!(stats_out.contains("Categorias cadastradas (5)"));
+
+    // Concurrent mock research server
+    assert!(!is_ecotourism_topic("Museus em Lisboa", &["europa".into()]));
+    assert!(is_ecotourism_topic("Trilha em Machu Picchu", &[]));
+    let mock_res = Router::new()
+        .route(
+            "/w/api.php",
+            get(|axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                if q.get("action").map(String::as_str) == Some("wbsearchentities") {
+                    Json(json!({"search": [{"id": "Q597", "label": "Lisboa", "description": "capital de Portugal"}]}))
+                } else {
+                    Json(json!(["Lisboa", ["Lisboa"], [""], ["https://pt.wikipedia.org/wiki/Lisboa"]]))
+                }
+            }),
+        )
+        .route(
+            "/api/rest_v1/page/summary/{title}",
+            get(|| async {
+                Json(json!({
+                    "extract": "Lisboa é a capital de Portugal.",
+                    "content_urls": {"desktop": {"page": "https://pt.wikipedia.org/wiki/Lisboa"}}
+                }))
+            }),
+        )
+        .route(
+            "/search",
+            get(|| async {
+                Json(json!([{"lat": "38.7223", "lon": "-9.1393", "display_name": "Lisboa, Portugal"}]))
+            }),
+        );
+    let base = spawn_mock_server(mock_res).await;
+    let endpoints = ResearchEndpoints {
+        wiki_pt_base: base.clone(),
+        wiki_en_base: base.clone(),
+        wikidata_base: base.clone(),
+        nominatim_base: base.clone(),
+        pubmed_base: format!("{base}/none"),
+        news_api_base: format!("{base}/none"),
+    };
+    let (ctx, srcs) = research_with_sources(
+        &reqwest::Client::new(),
+        &default_settings(),
+        &endpoints,
+        "Lisboa",
+        &["europa".into()],
+        6,
+    )
+    .await;
+    assert!(ctx.contains("[Wikipedia PT] Lisboa:"));
+    assert!(ctx.contains("[Wikidata Q597]"));
+    assert!(ctx.contains("[OpenStreetMap]"));
+    assert!(ctx.contains("38.7223,-9.1393"));
+    assert!(srcs.iter().any(|u| u == "https://pt.wikipedia.org/wiki/Lisboa"));
+
+    // Cannibalization check against real DB rows
+    assert!(find_cannibalizing_post(&pool, "Sem post algum", 0.60).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn postgres_live_migration_rls_and_crud() {
+    let Ok(pg_url) = std::env::var("TEST_POSTGRES_URL") else {
+        return;
+    };
+    if pg_url.trim().is_empty() {
+        return;
+    }
+
+    let pool = db::connect(&pg_url).await.expect("connect postgres");
+    assert!(pool.is_postgres());
+
+    // Verify migrations are strictly idempotent (including SERIAL/INT4 + RLS enablement)
+    db::migrate(&pool).await.expect("first postgres migrate");
+    db::migrate(&pool).await.expect("second idempotent postgres migrate");
+
+    // Verify Row Level Security enabled on all 5 tables
+    if let db::DbPool::Postgres(ref pg) = pool {
+        let rls_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' \
+               AND c.relname IN ('app_settings','categories','posts','post_redirects','topic_queue') \
+               AND c.relrowsecurity = true",
+        )
+        .fetch_one(pg)
+        .await
+        .expect("check rls");
+        assert_eq!(rls_count, 5);
+    }
+
+    let cat = crud::get_or_create_category(&pool, "Roteiros PG", Some("Desc"))
+        .await
+        .expect("category");
+    let now = utcnow();
+    let p1 = crud::create_post(
+        &pool,
+        &PostCreate {
+            title: "Roteiro Postgres em Bonito MS".into(),
+            summary: "Resumo bonito".into(),
+            content: "# Roteiro Postgres em Bonito MS\n\n---\n\nTexto útil sobre flutuação.".into(),
+            cover_image: Some("https://thumb.wikimedia.org/bonito.jpg".into()),
+            status: PostStatus::Scheduled,
+            scheduled_at: Some(now - Duration::hours(1)),
+            keywords: vec!["bonito".into(), "flutuacao".into()],
+            tags: vec!["Mato Grosso do Sul".into(), "Bonito".into()],
+            kit_recommendations: vec![],
+            travel_meta: TravelMeta::default(),
+            structured_meta: StructuredMeta::default(),
+            meta_title: String::new(),
+            meta_description: String::new(),
+            category_id: Some(cat.id),
+            related_post_id: None,
+        },
+    )
+    .await
+    .expect("create p1");
+    assert_eq!(p1.category.as_ref().unwrap().slug, "roteiros-pg");
+
+    let published = crud::publish_due_posts(&pool, now).await.expect("publish due");
+    assert!(published >= 1);
+
+    // Double-option clear cover_image & rename slug -> redirect
+    let patched = crud::update_post(
+        &pool,
+        p1.id,
+        &blog_turismo_api::schemas::PostUpdate {
+            cover_image: Some(None),
+            slug: Some("bonito-postgres-novo".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("update p1")
+    .expect("exists");
+    assert!(patched.cover_image.is_none());
+
+    let (redir_post, is_redir) = crud::get_post_by_slug_or_redirect(&pool, &p1.slug)
+        .await
+        .expect("redirect");
+    assert!(is_redir);
+    assert_eq!(redir_post.unwrap().id, p1.id);
+
+    let list = crud::list_posts(
+        &pool,
+        crud::ListPostsFilter {
+            status: Some("published"),
+            q: Some("bonito"),
+            tag: Some("mato-grosso-do-sul"),
+            compact: true,
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("list");
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].content, "");
+
+    let added = seed_topic_queue(&pool).await.expect("seed queue");
+    assert!(added > 0 || crud::count_queue_by_status(&pool).await.unwrap().values().sum::<i64>() > 0);
+    let next = blog_turismo_api::services::destinations::pick_next_topic(&pool, false)
+        .await
+        .expect("pick next");
+    assert!(next.is_some());
+
+    let audit = blog_turismo_api::services::validator::run_self_audit(&pool, None, true, false, 50, 10)
+        .await
+        .expect("self audit");
+    assert!(audit.total_checked >= 1);
+
+    let _relinked = crud::backfill_related_posts(&pool).await.expect("relink");
+
+    crud::delete_post(&pool, p1.id).await.expect("cleanup p1");
+}

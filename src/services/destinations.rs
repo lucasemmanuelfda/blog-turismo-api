@@ -1,0 +1,376 @@
+use std::collections::HashSet;
+
+use crate::{
+    db::DbPool, models::TopicQueueRow, services::slug::norm_text, timeutil::utcnow,
+};
+
+pub const REGION_ORDER: &[&str] = &[
+    "brasil",
+    "europa",
+    "america_sul",
+    "asia",
+    "america_norte",
+    "africa",
+    "oceania",
+];
+
+/// (topic, destination, country, region, is_international, iata_code)
+pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
+    // Brasil
+    ("Roteiro completo em Bonito MS: flutuação e grutas", "Bonito", "Brasil", "brasil", false, "CGR"),
+    ("Guia prático de Fernando de Noronha: praias e taxas", "Fernando de Noronha", "Brasil", "brasil", false, "FEN"),
+    ("Chapada dos Veadeiros: melhores trilhas e cachoeiras", "Chapada dos Veadeiros", "Brasil", "brasil", false, "BSB"),
+    ("Jalapão no Tocantins: fervedouros e dunas", "Jalapão", "Brasil", "brasil", false, "PMW"),
+    ("Roteiro em Gramado e Canela na Serra Gaúcha", "Gramado", "Brasil", "brasil", false, "POA"),
+    ("O que fazer em Florianópolis: praias e trilhas", "Florianópolis", "Brasil", "brasil", false, "FLN"),
+    ("Paraty e Trindade RJ: centro histórico e mar", "Paraty", "Brasil", "brasil", false, "GIG"),
+    ("Ilha Grande RJ: praias, trilhas e barco", "Ilha Grande", "Brasil", "brasil", false, "GIG"),
+    ("Arraial do Cabo RJ: melhores praias e mergulho", "Arraial do Cabo", "Brasil", "brasil", false, "GIG"),
+    ("Chapada Diamantina BA: bases, grutas e trilhas", "Chapada Diamantina", "Brasil", "brasil", false, "SSA"),
+    ("Morro de São Paulo BA: praias e como chegar", "Morro de São Paulo", "Brasil", "brasil", false, "SSA"),
+    ("Porto de Galinhas e Praia dos Carneiros PE", "Porto de Galinhas", "Brasil", "brasil", false, "REC"),
+    ("Jericoacoara CE: lagoas, dunas e pôr do sol", "Jericoacoara", "Brasil", "brasil", false, "FOR"),
+    ("Foz do Iguaçu PR: Cataratas e lados brasileiro e argentino", "Foz do Iguaçu", "Brasil", "brasil", false, "IGU"),
+    ("Ouro Preto e Tiradentes MG: roteiro histórico", "Ouro Preto", "Brasil", "brasil", false, "CNF"),
+    ("Alter do Chão PA: o Caribe amazônico no Rio Tapajós", "Alter do Chão", "Brasil", "brasil", false, "STM"),
+    ("Manaus e Amazônia: ecoturismo e passeios de barco", "Manaus", "Brasil", "brasil", false, "MAO"),
+    ("Pantanal Sul: melhor época para ver fauna", "Pantanal", "Brasil", "brasil", false, "CGR"),
+    ("Urubici e Serra Catarinense: mirantes e frio", "Urubici", "Brasil", "brasil", false, "FLN"),
+    ("Campos do Jordão SP: roteiro de inverno e natureza", "Campos do Jordão", "Brasil", "brasil", false, "GRU"),
+    // Europa
+    ("Roteiro em Lisboa: bairros, mirantes e bate-voltas", "Lisboa", "Portugal", "europa", true, "LIS"),
+    ("Porto e Vale do Douro: vinícolas e centro histórico", "Porto", "Portugal", "europa", true, "OPO"),
+    ("Algarve em Portugal: melhores praias e falésias", "Algarve", "Portugal", "europa", true, "OPO"),
+    ("Madri na Espanha: museus, parques e tapas", "Madri", "Espanha", "europa", true, "MAD"),
+    ("Barcelona em 4 dias: Gaudí, bairros e praia", "Barcelona", "Espanha", "europa", true, "BCN"),
+    ("Sevilha e Andaluzia: arquitetura e cultura", "Sevilha", "Espanha", "europa", true, "MAD"),
+    ("Paris em 5 dias: bairros, museus e transporte", "Paris", "França", "europa", true, "CDG"),
+    ("Roma em 4 dias: história, gastronomia e ingressos", "Roma", "Itália", "europa", true, "FCO"),
+    ("Florença e Toscana: arte, vilas e estradas", "Florença", "Itália", "europa", true, "FCO"),
+    ("Veneza em 2 dias: canais, ilhas e como economizar", "Veneza", "Itália", "europa", true, "MXP"),
+    ("Milão e Lago de Como: roteiro de arte e lagos", "Milão", "Itália", "europa", true, "MXP"),
+    ("Londres em 5 dias: bairros, museus grátis e metrô", "Londres", "Reino Unido", "europa", true, "LHR"),
+    ("Edimburgo na Escócia: castelo, trilhas e pubs", "Edimburgo", "Reino Unido", "europa", true, "LHR"),
+    ("Amsterdã em 3 dias: canais, bikes e museus", "Amsterdã", "Países Baixos", "europa", true, "AMS"),
+    ("Praga na República Tcheca: centro histórico e custos", "Praga", "República Tcheca", "europa", true, "FRA"),
+    ("Viena na Áustria: palácios, música e cafés", "Viena", "Áustria", "europa", true, "MUC"),
+    ("Munique e Baviera: castelos e bate-voltas", "Munique", "Alemanha", "europa", true, "MUC"),
+    ("Berlim em 4 dias: história, cultura e vida urbana", "Berlim", "Alemanha", "europa", true, "FRA"),
+    ("Zurique e Alpes Suíços: trens panorâmicos e custos", "Zurique", "Suíça", "europa", true, "ZRH"),
+    ("Atenas e ilhas gregas: como planejar o roteiro", "Atenas", "Grécia", "europa", true, "ATH"),
+    ("Santorini na Grécia: melhor época e como economizar", "Santorini", "Grécia", "europa", true, "ATH"),
+    ("Istambul na Turquia: Ásia e Europa no mesmo roteiro", "Istambul", "Turquia", "europa", true, "IST"),
+    ("Capadócia na Turquia: balões, vales e cavernas", "Capadócia", "Turquia", "europa", true, "IST"),
+    ("Dublin na Irlanda: cidade, falésias e bate-voltas", "Dublin", "Irlanda", "europa", true, "LHR"),
+    ("Dubrovnik na Croácia: muralhas e Mar Adriático", "Dubrovnik", "Croácia", "europa", true, "FCO"),
+    // América do Sul
+    ("Buenos Aires em 4 dias: bairros, tango e câmbio", "Buenos Aires", "Argentina", "america_sul", true, "EZE"),
+    ("Bariloche na Argentina: inverno, lagos e trilhas", "Bariloche", "Argentina", "america_sul", true, "BRC"),
+    ("Mendoza na Argentina: vinícolas e Cordilheira", "Mendoza", "Argentina", "america_sul", true, "EZE"),
+    ("Santiago do Chile: bairros, vinícolas e neve", "Santiago", "Chile", "america_sul", true, "SCL"),
+    ("Deserto do Atacama no Chile: altitude e passeios", "San Pedro de Atacama", "Chile", "america_sul", true, "SCL"),
+    ("Patagônia Chilena: Torres del Paine e trilhas", "Torres del Paine", "Chile", "america_sul", true, "SCL"),
+    ("Montevidéu no Uruguai: rambla, mercados e vinícolas", "Montevidéu", "Uruguai", "america_sul", true, "MVD"),
+    ("Colônia do Sacramento e Punta del Este: bate-volta", "Punta del Este", "Uruguai", "america_sul", true, "MVD"),
+    ("Cusco e Machu Picchu no Peru: altitude e ingressos", "Cusco", "Peru", "america_sul", true, "CUZ"),
+    ("Lima no Peru: gastronomia, Miraflores e centro", "Lima", "Peru", "america_sul", true, "LIM"),
+    ("Bogotá na Colômbia: cultura, Monserrate e altitude", "Bogotá", "Colômbia", "america_sul", true, "BOG"),
+    ("Cartagena na Colômbia: cidade murada e ilhas", "Cartagena", "Colômbia", "america_sul", true, "CTG"),
+    ("Medellín na Colômbia: bairros, inovação e bate-voltas", "Medellín", "Colômbia", "america_sul", true, "BOG"),
+    ("Salar de Uyuni na Bolívia: guia de travessia", "Uyuni", "Bolívia", "america_sul", true, "LIM"),
+    ("Quito e Galápagos no Equador: planejamento prático", "Quito", "Equador", "america_sul", true, "BOG"),
+    // Ásia
+    ("Tóquio no Japão: bairros, metrô e gastronomia", "Tóquio", "Japão", "asia", true, "HND"),
+    ("Kyoto no Japão: templos, tradições e melhor época", "Kyoto", "Japão", "asia", true, "KIX"),
+    ("Osaka no Japão: comida de rua e bate-voltas", "Osaka", "Japão", "asia", true, "KIX"),
+    ("Seul na Coreia do Sul: palácios, cultura e transporte", "Seul", "Coreia do Sul", "asia", true, "ICN"),
+    ("Bangkok na Tailândia: templos, mercados e custos", "Bangkok", "Tailândia", "asia", true, "BKK"),
+    ("Chiang Mai na Tailândia: cultura e natureza", "Chiang Mai", "Tailândia", "asia", true, "BKK"),
+    ("Ilhas Phi Phi e Krabi na Tailândia: roteiro prático", "Krabi", "Tailândia", "asia", true, "BKK"),
+    ("Singapura em 3 dias: atrações, metrô e gastronomia", "Singapura", "Singapura", "asia", true, "SIN"),
+    ("Bali na Indonésia: Ubud, praias e templos", "Bali", "Indonésia", "asia", true, "SIN"),
+    ("Dubai nos Emirados Árabes: deserto, bairros e custos", "Dubai", "Emirados Árabes", "asia", true, "DXB"),
+    ("Doha no Catar: escala longa, museus e souq", "Doha", "Catar", "asia", true, "DOH"),
+    ("Hanói e Baía de Ha Long no Vietnã: guia prático", "Hanói", "Vietnã", "asia", true, "BKK"),
+    ("Siem Reap e Angkor Wat no Camboja: ingressos e dicas", "Siem Reap", "Camboja", "asia", true, "BKK"),
+    ("Petra e Wadi Rum na Jordânia: roteiro pelo deserto", "Petra", "Jordânia", "asia", true, "DOH"),
+    // América do Norte
+    ("Nova York em 5 dias: bairros, metrô e economia", "Nova York", "Estados Unidos", "america_norte", true, "JFK"),
+    ("Miami na Flórida: praias, bairros e compras", "Miami", "Estados Unidos", "america_norte", true, "MIA"),
+    ("Orlando na Flórida: parques, transporte e dicas", "Orlando", "Estados Unidos", "america_norte", true, "MCO"),
+    ("Los Angeles na Califórnia: praias e logística de carro", "Los Angeles", "Estados Unidos", "america_norte", true, "LAX"),
+    ("São Francisco na Califórnia: bairros e pontes", "São Francisco", "Estados Unidos", "america_norte", true, "SFO"),
+    ("Las Vegas e Grand Canyon: roteiro e bate-voltas", "Las Vegas", "Estados Unidos", "america_norte", true, "LAS"),
+    ("Toronto no Canadá: bairros, lagos e Cataratas", "Toronto", "Canadá", "america_norte", true, "YYZ"),
+    ("Vancouver e Banff no Canadá: natureza e montanhas", "Vancouver", "Canadá", "america_norte", true, "YYZ"),
+    ("Cidade do México: bairros, museus e gastronomia", "Cidade do México", "México", "america_norte", true, "MEX"),
+    ("Cancún e Riviera Maya: praias, cenotes e ruínas", "Cancún", "México", "america_norte", true, "CUN"),
+    ("Punta Cana na República Dominicana: praias e dicas", "Punta Cana", "República Dominicana", "america_norte", true, "PUJ"),
+    ("Cidade do Panamá: canal, casco viejo e conexão", "Cidade do Panamá", "Panamá", "america_norte", true, "PTY"),
+    // África
+    ("Cidade do Cabo na África do Sul: Table Mountain e vinícolas", "Cidade do Cabo", "África do Sul", "africa", true, "CPT"),
+    ("Johanesburgo e Parque Kruger: guia de safári", "Kruger", "África do Sul", "africa", true, "JNB"),
+    ("Marrakech no Marrocos: medina, souks e deserto", "Marrakech", "Marrocos", "africa", true, "MAD"),
+    ("Cairo e Pirâmides de Gizé no Egito: roteiro prático", "Cairo", "Egito", "africa", true, "DOH"),
+    ("Luxor e Vale dos Reis no Egito: templos e Nilo", "Luxor", "Egito", "africa", true, "DOH"),
+    ("Zanzibar na Tanzânia: praias e Stone Town", "Zanzibar", "Tanzânia", "africa", true, "DOH"),
+    ("Ilhas Maurício: praias, lagos e melhor época", "Ilhas Maurício", "Maurício", "africa", true, "DXB"),
+    ("Nairóbi e safári no Quênia: planejamento básico", "Nairóbi", "Quênia", "africa", true, "DOH"),
+    // Oceania
+    ("Sydney na Austrália: ópera, praias e Blue Mountains", "Sydney", "Austrália", "oceania", true, "SYD"),
+    ("Melbourne na Austrália: cultura, cafés e Great Ocean Road", "Melbourne", "Austrália", "oceania", true, "SYD"),
+    ("Auckland na Nova Zelândia: ilhas e ponto de partida", "Auckland", "Nova Zelândia", "oceania", true, "SYD"),
+    ("Queenstown na Nova Zelândia: aventura e fiordes", "Queenstown", "Nova Zelândia", "oceania", true, "SYD"),
+    ("Gold Coast e Grande Barreira de Corais na Austrália", "Gold Coast", "Austrália", "oceania", true, "SYD"),
+];
+
+pub fn canonical_topic_key(text: &str) -> String {
+    let mut s = norm_text(text);
+    if s.len() > 190 {
+        s.truncate(190);
+    }
+    s.trim().to_string()
+}
+
+pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
+    let existing: HashSet<String> = match pool {
+        DbPool::Sqlite(p) => sqlx::query_scalar::<_, String>("SELECT canonical_key FROM topic_queue")
+            .fetch_all(p)
+            .await?
+            .into_iter()
+            .collect(),
+        DbPool::Postgres(p) => sqlx::query_scalar::<_, String>("SELECT canonical_key FROM topic_queue")
+            .fetch_all(p)
+            .await?
+            .into_iter()
+            .collect(),
+    };
+
+    let mut seen = existing;
+    let mut added = 0u64;
+    let now = utcnow();
+
+    for &(topic, destination, country, region, is_intl, iata) in GLOBAL_DESTINATIONS {
+        let key = canonical_topic_key(&format!("{destination} {country}"));
+        if key.is_empty() || !seen.insert(key.clone()) {
+            continue;
+        }
+        match pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(
+                    "INSERT INTO topic_queue (topic, canonical_key, destination, country, region, is_international, iata_code, status, created_at) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
+                )
+                .bind(topic)
+                .bind(&key)
+                .bind(destination)
+                .bind(country)
+                .bind(region)
+                .bind(is_intl)
+                .bind(iata)
+                .bind(now)
+                .execute(p)
+                .await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(
+                    "INSERT INTO topic_queue (topic, canonical_key, destination, country, region, is_international, iata_code, status, created_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)",
+                )
+                .bind(topic)
+                .bind(&key)
+                .bind(destination)
+                .bind(country)
+                .bind(region)
+                .bind(is_intl)
+                .bind(iata)
+                .bind(now)
+                .execute(p)
+                .await?;
+            }
+        }
+        added += 1;
+    }
+    Ok(added)
+}
+
+async fn last_generated_region(pool: &DbPool) -> Result<Option<String>, sqlx::Error> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_scalar(
+                "SELECT region FROM topic_queue WHERE status = 'generated' \
+                 ORDER BY used_at DESC NULLS LAST, id DESC LIMIT 1",
+            )
+            .fetch_optional(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_scalar(
+                "SELECT region FROM topic_queue WHERE status = 'generated' \
+                 ORDER BY used_at DESC NULLS LAST, id DESC LIMIT 1",
+            )
+            .fetch_optional(p)
+            .await
+        }
+    }
+}
+
+async fn pending_for_region(pool: &DbPool, region: &str) -> Result<Vec<TopicQueueRow>, sqlx::Error> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
+                 FROM topic_queue WHERE status = 'pending' AND region = ? ORDER BY id ASC LIMIT 10",
+            )
+            .bind(region)
+            .fetch_all(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
+                 FROM topic_queue WHERE status = 'pending' AND region = $1 ORDER BY id ASC LIMIT 10",
+            )
+            .bind(region)
+            .fetch_all(p)
+            .await
+        }
+    }
+}
+
+async fn pending_any(pool: &DbPool) -> Result<Vec<TopicQueueRow>, sqlx::Error> {
+    let sql = "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
+               FROM topic_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 10";
+    match pool {
+        DbPool::Sqlite(p) => sqlx::query_as(sql).fetch_all(p).await,
+        DbPool::Postgres(p) => sqlx::query_as(sql).fetch_all(p).await,
+    }
+}
+
+pub async fn mark_topic_skipped(pool: &DbPool, queue_id: i32) -> Result<(), sqlx::Error> {
+    let now = utcnow();
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(queue_id)
+                .execute(p)
+                .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = $1 WHERE id = $2")
+                .bind(now)
+                .bind(queue_id)
+                .execute(p)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn mark_topic_generated(
+    pool: &DbPool,
+    queue_id: i32,
+    post_id: i32,
+) -> Result<(), sqlx::Error> {
+    let now = utcnow();
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'generated', post_id = ?, used_at = ? WHERE id = ?",
+            )
+            .bind(post_id)
+            .bind(now)
+            .bind(queue_id)
+            .execute(p)
+            .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'generated', post_id = $1, used_at = $2 WHERE id = $3",
+            )
+            .bind(post_id)
+            .bind(now)
+            .bind(queue_id)
+            .execute(p)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn mark_topic_failed(pool: &DbPool, queue_id: i32) -> Result<(), sqlx::Error> {
+    let now = utcnow();
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query("UPDATE topic_queue SET status = 'failed', used_at = ? WHERE id = ?")
+                .bind(now)
+                .bind(queue_id)
+                .execute(p)
+                .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query("UPDATE topic_queue SET status = 'failed', used_at = $1 WHERE id = $2")
+                .bind(now)
+                .bind(queue_id)
+                .execute(p)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Selects the next pending destination using regional round-robin, skipping cannibalizing topics.
+pub async fn pick_next_topic(
+    pool: &DbPool,
+    skip_cannibalizing: bool,
+) -> Result<Option<TopicQueueRow>, sqlx::Error> {
+    let last_region = last_generated_region(pool).await?;
+    let start_idx = last_region
+        .as_deref()
+        .and_then(|r| REGION_ORDER.iter().position(|x| *x == r))
+        .map(|idx| (idx + 1) % REGION_ORDER.len())
+        .unwrap_or(0);
+
+    let existing_posts = if skip_cannibalizing {
+        crate::crud::fetch_post_light_all(pool).await?
+    } else {
+        Vec::new()
+    };
+
+    for offset in 0..REGION_ORDER.len() {
+        let region = REGION_ORDER[(start_idx + offset) % REGION_ORDER.len()];
+        let candidates = pending_for_region(pool, region).await?;
+        for item in candidates {
+            if skip_cannibalizing
+                && crate::services::cannibalization::find_cannibalizing_in_rows(
+                    &existing_posts,
+                    &item.topic,
+                    0.60,
+                )
+                .is_some()
+            {
+                mark_topic_skipped(pool, item.id).await?;
+                continue;
+            }
+            return Ok(Some(item));
+        }
+    }
+
+    for item in pending_any(pool).await? {
+        if skip_cannibalizing
+            && crate::services::cannibalization::find_cannibalizing_in_rows(
+                &existing_posts,
+                &item.topic,
+                0.60,
+            )
+            .is_some()
+        {
+            mark_topic_skipped(pool, item.id).await?;
+            continue;
+        }
+        return Ok(Some(item));
+    }
+
+    Ok(None)
+}
