@@ -8,4 +8,4 @@ apscheduler>=3.10
 openai>=3.74.1
 pytrends>=4.9,<5
 python-multipart
-httpx>=0.27
+httpx>=0.29.0
