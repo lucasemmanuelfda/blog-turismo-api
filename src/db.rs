@@ -32,7 +32,7 @@ impl DbPool {
                 sqlx::query("SELECT 1").execute(p).await?;
             }
             Self::Postgres(p) => {
-                sqlx::query("SELECT 1").execute(p).await?;
+                sqlx::query("SELECT 1").persistent(false).execute(p).await?;
             }
         }
         Ok(())
@@ -368,12 +368,13 @@ async fn migrate_postgres(pool: &PgPool) -> Result<(), sqlx::Error> {
         )"#,
     ];
     for stmt in ddl {
-        sqlx::query(stmt).execute(pool).await?;
+        sqlx::query(stmt).persistent(false).execute(pool).await?;
     }
 
     let existing_cols: Vec<String> = sqlx::query_scalar(
         "SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'posts'",
     )
+    .persistent(false)
     .fetch_all(pool)
     .await?;
 
@@ -397,12 +398,12 @@ async fn migrate_postgres(pool: &PgPool) -> Result<(), sqlx::Error> {
     ];
     for (col, alter_sql) in migrations {
         if !existing_cols.iter().any(|c| c == col) {
-            sqlx::query(alter_sql).execute(pool).await?;
+            sqlx::query(alter_sql).persistent(false).execute(pool).await?;
         }
     }
 
     for idx_sql in INDEX_SQL {
-        sqlx::query(idx_sql).execute(pool).await?;
+        sqlx::query(idx_sql).persistent(false).execute(pool).await?;
     }
 
     for table in [
@@ -413,7 +414,7 @@ async fn migrate_postgres(pool: &PgPool) -> Result<(), sqlx::Error> {
         "topic_queue",
     ] {
         let rls_sql = format!(r#"ALTER TABLE public."{table}" ENABLE ROW LEVEL SECURITY"#);
-        sqlx::query(&rls_sql).execute(pool).await?;
+        sqlx::query(&rls_sql).persistent(false).execute(pool).await?;
     }
     Ok(())
 }

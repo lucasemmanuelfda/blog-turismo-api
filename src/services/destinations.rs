@@ -140,6 +140,7 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
             .into_iter()
             .collect(),
         DbPool::Postgres(p) => sqlx::query_scalar::<_, String>("SELECT canonical_key FROM topic_queue")
+            .persistent(false)
             .fetch_all(p)
             .await?
             .into_iter()
@@ -177,6 +178,7 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
                     "INSERT INTO topic_queue (topic, canonical_key, destination, country, region, is_international, iata_code, status, created_at) \
                      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)",
                 )
+                .persistent(false)
                 .bind(topic)
                 .bind(&key)
                 .bind(destination)
@@ -209,6 +211,7 @@ async fn last_generated_region(pool: &DbPool) -> Result<Option<String>, sqlx::Er
                 "SELECT region FROM topic_queue WHERE status = 'generated' \
                  ORDER BY used_at DESC NULLS LAST, id DESC LIMIT 1",
             )
+            .persistent(false)
             .fetch_optional(p)
             .await
         }
@@ -231,6 +234,7 @@ async fn pending_for_region(pool: &DbPool, region: &str) -> Result<Vec<TopicQueu
                 "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
                  FROM topic_queue WHERE status = 'pending' AND region = $1 ORDER BY id ASC LIMIT 10",
             )
+            .persistent(false)
             .bind(region)
             .fetch_all(p)
             .await
@@ -243,7 +247,7 @@ async fn pending_any(pool: &DbPool) -> Result<Vec<TopicQueueRow>, sqlx::Error> {
                FROM topic_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 10";
     match pool {
         DbPool::Sqlite(p) => sqlx::query_as(sql).fetch_all(p).await,
-        DbPool::Postgres(p) => sqlx::query_as(sql).fetch_all(p).await,
+        DbPool::Postgres(p) => sqlx::query_as(sql).persistent(false).fetch_all(p).await,
     }
 }
 
@@ -259,6 +263,7 @@ pub async fn mark_topic_skipped(pool: &DbPool, queue_id: i32) -> Result<(), sqlx
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = $1 WHERE id = $2")
+                .persistent(false)
                 .bind(now)
                 .bind(queue_id)
                 .execute(p)
@@ -289,6 +294,7 @@ pub async fn mark_topic_generated(
             sqlx::query(
                 "UPDATE topic_queue SET status = 'generated', post_id = $1, used_at = $2 WHERE id = $3",
             )
+            .persistent(false)
             .bind(post_id)
             .bind(now)
             .bind(queue_id)
@@ -311,6 +317,7 @@ pub async fn mark_topic_failed(pool: &DbPool, queue_id: i32) -> Result<(), sqlx:
         }
         DbPool::Postgres(p) => {
             sqlx::query("UPDATE topic_queue SET status = 'failed', used_at = $1 WHERE id = $2")
+                .persistent(false)
                 .bind(now)
                 .bind(queue_id)
                 .execute(p)
