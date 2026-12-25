@@ -80,7 +80,12 @@ pub async fn generate_and_persist_post(
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, topic = topic, "Falha ao gerar conteúdo");
-            AppError::bad_gateway("Falha ao gerar conteúdo. Tente novamente mais tarde.")
+            // Keep the real provider/parse cause (clipped) so /health/blog
+            // shows why generation failed instead of a generic message.
+            let detail: String = e.chars().take(220).collect();
+            AppError::bad_gateway(format!(
+                "Falha ao gerar conteúdo. Tente novamente mais tarde. Causa: {detail}"
+            ))
         })?;
 
     // Cross-model Reflexion loop (saves up to 5 short rules in app_settings)

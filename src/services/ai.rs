@@ -658,7 +658,38 @@ Memória do blog (evite duplicar títulos já publicados e mantenha coerência):
         let sys_prompt = self.system_prompt(lang);
 
         let raw = self.create_completion(&user_prompt, &sys_prompt, provider).await?;
-        let mut data = parse_generated_json(&raw)?;
+        // A provider can answer HTTP 200 with truncated/invalid JSON. That
+        // must fail over to the reserve providers too, not kill the run:
+        // previously only HTTP errors failed over, parse errors did not.
+        let mut data = match parse_generated_json(&raw) {
+            Ok(data) => data,
+            Err(parse_err) if provider == "auto" => {
+                let mut recovered = None;
+                let mut causes = vec![format!("principal: {parse_err}")];
+                for reserve in ["fallback", "secondary"] {
+                    match self.create_completion(&user_prompt, &sys_prompt, reserve).await {
+                        Ok(reserve_raw) => match parse_generated_json(&reserve_raw) {
+                            Ok(reserve_data) => {
+                                recovered = Some(reserve_data);
+                                break;
+                            }
+                            Err(e) => causes.push(format!("{reserve}: {e}")),
+                        },
+                        Err(e) => causes.push(format!("{reserve}: {e}")),
+                    }
+                }
+                match recovered {
+                    Some(data) => data,
+                    None => {
+                        return Err(format!(
+                            "Resposta da IA inválida em todos os provedores ({})",
+                            causes.join(" | ")
+                        ))
+                    }
+                }
+            }
+            Err(parse_err) => return Err(parse_err),
+        };
 
         // Quality gate E-E-A-T retry with fallback provider if incomplete
         let gate = check_quality_gate(&data.content);
@@ -854,6 +885,13 @@ Responda apenas JSON: {{\"score\": 0-100, \"issues\": [\"...\"]}}.\n\n{excerpt}"
                 .ok_or_else(|| "Provedor reserva (fallback) não configurado".to_string())?;
             return self.try_chat(cfg, user_prompt, system_prompt).await;
         }
+        if provider == "secondary" {
+            let cfg = self
+                .secondary
+                .as_ref()
+                .ok_or_else(|| "Provedor secundário não configurado".to_string())?;
+            return self.try_chat(cfg, user_prompt, system_prompt).await;
+        }
 
         let primary = self
             .primary
@@ -869,25 +907,37 @@ Responda apenas JSON: {{\"score\": 0-100, \"issues\": [\"...\"]}}.\n\n{excerpt}"
             return Err(first_err);
         }
 
+        // Aggregate every provider's cause: returning only the first error
+        // hid whether the reserve providers were even reached.
+        let mut causes = vec![format!("principal: {first_err}")];
         if let Some(ref sec) = self.secondary {
             match self.try_chat(sec, user_prompt, system_prompt).await {
                 Ok(out) => return Ok(out),
-                Err(e) => tracing::warn!(error = %e, "Provedor secundário indisponível"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Provedor secundário indisponível");
+                    causes.push(format!("secundário: {e}"));
+                }
             }
         }
         if let Some(ref fb) = self.fallback {
             match self.try_chat(fb, user_prompt, system_prompt).await {
                 Ok(out) => return Ok(out),
-                Err(e) => tracing::warn!(error = %e, "Provedor fallback indisponível"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Provedor fallback indisponível");
+                    causes.push(format!("reserva: {e}"));
+                }
             }
         }
         for ext in &self.extras {
             match self.try_chat(ext, user_prompt, system_prompt).await {
                 Ok(out) => return Ok(out),
-                Err(e) => tracing::warn!(provider = ext.name, error = %e, "Provedor extra ignorado"),
+                Err(e) => {
+                    tracing::warn!(provider = ext.name, error = %e, "Provedor extra ignorado");
+                    causes.push(format!("{}: {e}", ext.name));
+                }
             }
         }
-        Err(first_err)
+        Err(causes.join(" | "))
     }
 
     async fn try_chat(
@@ -1018,13 +1068,21 @@ async fn extract_chat_content(resp: reqwest::Response) -> Result<String, String>
         .and_then(|c| c.get("finish_reason"))
         .and_then(|v| v.as_str())
     {
-        tracing::warn!("Resposta da LLM truncada por limite de comprimento (finish_reason=length)");
+        // Truncated JSON cannot parse; fail here so create_completion
+        // fails over to the reserve provider instead of dying on parse.
+        return Err(
+            "Resposta da IA truncada por limite de comprimento (finish_reason=length)"
+                .to_string(),
+        );
     }
     let content = choice
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|v| v.as_str())
-        .unwrap_or("{}");
+        .unwrap_or("");
+    if content.trim().is_empty() {
+        return Err("Resposta da IA vazia (sem content)".to_string());
+    }
     Ok(content.to_string())
 }
 
