@@ -258,13 +258,101 @@ fn post_words(title: &str, keywords_raw: &str, tags_raw: &str, structured_raw: &
         .collect()
 }
 
-fn post_has_tag(tags_raw: &str, target_norm: &str) -> bool {
-    if target_norm.is_empty() || tags_raw.trim().is_empty() {
-        return false;
+/// Tag filtering runs in SQL (with LIMIT/OFFSET), never by loading every
+/// post and filtering in memory. Stored tags are a JSON array
+/// (`["mato grosso do sul","bonito"]`) or legacy CSV, and matching mirrors
+/// `norm_tag`: case/accent-insensitive, `-`/`_`/space equivalent, and only
+/// a whole tag element matches (tag "sul" does not match the tag
+/// "mato grosso do sul").
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len());
+    for ch in term.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
     }
-    parse_json_string_vec_or_csv(tags_raw)
-        .iter()
-        .any(|t| norm_tag(t) == target_norm)
+    out
+}
+
+/// Postgres LIKE pattern matching one whole tag element against
+/// `canonical_tags_expr_pg` output (a comma-separated list).
+fn tag_like_pattern(target_norm: &str) -> String {
+    format!("%,{},%", escape_like(target_norm))
+}
+
+/// Postgres expression canonicalizing `p.tags` the same way `norm_tag`
+/// does: lowercase (Unicode-aware), accents folded, `-`/`_` become spaces,
+/// and JSON/CSV separators (`[`, `]`, `"`, `;`) become commas, with
+/// separator spacing normalized. Fixed literals only — the searched tag
+/// itself is always a bound parameter.
+fn canonical_tags_expr_pg() -> &'static str {
+    "replace(replace(replace(replace(\
+     translate(lower(coalesce(p.tags, '')), \
+     'áàâãäåéèêëíìîïóòôõöúùûüçñýÿ-_[]\";', \
+     'aaaaaaeeeeiiiiooooouuuucnyy  ,,,,'), \
+     ', ', ','), ' ,', ','), '  ', ' '), '  ', ' ')"
+}
+
+/// SQLite has no translate() and its parser overflows on deeply nested
+/// replace() chains, so instead the searched tag becomes GLOB patterns
+/// whose character classes cover case/accent variants of each letter.
+/// The patterns anchor the tag between JSON/CSV separators (or the start/
+/// end of the field), so only a whole tag element matches.
+const TAG_GLOB_CLASSES: &[(char, &str)] = &[
+    ('a', "aAáàâãäåÁÀÂÃÄÅ"),
+    ('e', "eEéèêëÉÈÊË"),
+    ('i', "iIíìîïÍÌÎÏ"),
+    ('o', "oOóòôõöÓÒÔÕÖ"),
+    ('u', "uUúùûüÚÙÛÜ"),
+    ('c', "cCçÇ"),
+    ('n', "nNñÑ"),
+    ('y', "yYýÿÝ"),
+];
+
+fn tag_glob(target_norm: &str) -> String {
+    let mut out = String::new();
+    for ch in target_norm.chars() {
+        if let Some((_, class)) = TAG_GLOB_CLASSES.iter().find(|(base, _)| *base == ch) {
+            out.push('[');
+            out.push_str(class);
+            out.push(']');
+        } else if ch == ' ' {
+            out.push_str("[-_ ]");
+        } else if ch.is_ascii_alphabetic() {
+            out.push('[');
+            out.push(ch);
+            out.push(ch.to_ascii_uppercase());
+            out.push(']');
+        } else if matches!(ch, '*' | '?' | '[') {
+            // GLOB metacharacters match literally inside a class.
+            out.push('[');
+            out.push(ch);
+            out.push(']');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn sqlite_tag_glob_patterns(target_norm: &str) -> Vec<String> {
+    let glob = tag_glob(target_norm);
+    let sep = "[,;\"]";
+    let mut patterns = Vec::new();
+    for before in [sep.to_string(), format!("{sep} ")] {
+        for after in [sep.to_string(), format!(" {sep}")] {
+            patterns.push(format!("*{before}{glob}{after}*"));
+        }
+    }
+    for after in [sep.to_string(), format!(" {sep}")] {
+        patterns.push(format!("{glob}{after}*"));
+    }
+    for before in [sep.to_string(), format!("{sep} ")] {
+        patterns.push(format!("*{before}{glob}"));
+    }
+    patterns.push(glob);
+    patterns
 }
 
 async fn all_post_slugs(pool: &DbPool) -> Result<Vec<String>, sqlx::Error> {
@@ -680,6 +768,20 @@ pub async fn list_posts(
             return Ok(Vec::new());
         }
     }
+    // Tag filtering happens in SQL (with LIMIT/OFFSET below), never by
+    // loading all matching posts and filtering in memory.
+    let tag_target = match filter.tag {
+        Some(tag) => {
+            let target = norm_tag(tag);
+            if target.is_empty() {
+                return Ok(Vec::new());
+            }
+            Some(target)
+        }
+        None => None,
+    };
+    let limit = filter.limit.max(0);
+    let offset = filter.offset.max(0);
     let select_cols = if filter.compact {
         POST_SELECT_COMPACT
     } else {
@@ -701,6 +803,16 @@ pub async fn list_posts(
             if let Some(cat) = filter.category.filter(|s| !s.trim().is_empty()) {
                 qb.push(" AND c.slug = ").push_bind(cat.trim());
             }
+            if let Some(target) = &tag_target {
+                qb.push(" AND (");
+                for (i, pattern) in sqlite_tag_glob_patterns(target).into_iter().enumerate() {
+                    if i > 0 {
+                        qb.push(" OR ");
+                    }
+                    qb.push("p.tags GLOB ").push_bind(pattern);
+                }
+                qb.push(")");
+            }
             if let Some(q) = filter.q.map(str::trim).filter(|s| !s.is_empty()) {
                 let term = format!("%{}%", q.to_lowercase());
                 qb.push(" AND (LOWER(p.title) LIKE ")
@@ -714,12 +826,10 @@ pub async fn list_posts(
                     .push(")");
             }
             qb.push(order_clause);
-            if filter.tag.is_none() {
-                qb.push(" LIMIT ")
-                    .push_bind(filter.limit)
-                    .push(" OFFSET ")
-                    .push_bind(filter.offset);
-            }
+            qb.push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
             qb.build_query_as::<PostJoinedRow>().fetch_all(p).await?
         }
         DbPool::Postgres(p) => {
@@ -730,6 +840,14 @@ pub async fn list_posts(
             }
             if let Some(cat) = filter.category.filter(|s| !s.trim().is_empty()) {
                 qb.push(" AND c.slug = ").push_bind(cat.trim());
+            }
+            if let Some(target) = &tag_target {
+                qb.push(format!(
+                    " AND (',' || {} || ',') LIKE ",
+                    canonical_tags_expr_pg()
+                ))
+                .push_bind(tag_like_pattern(target))
+                .push(" ESCAPE '\\'");
             }
             if let Some(q) = filter.q.map(str::trim).filter(|s| !s.is_empty()) {
                 let term = format!("%{q}%");
@@ -744,12 +862,10 @@ pub async fn list_posts(
                     .push(")");
             }
             qb.push(order_clause);
-            if filter.tag.is_none() {
-                qb.push(" LIMIT ")
-                    .push_bind(filter.limit)
-                    .push(" OFFSET ")
-                    .push_bind(filter.offset);
-            }
+            qb.push(" LIMIT ")
+                .push_bind(limit)
+                .push(" OFFSET ")
+                .push_bind(offset);
             qb.build_query_as::<PostJoinedRow>()
                 .persistent(false)
                 .fetch_all(p)
@@ -757,18 +873,7 @@ pub async fn list_posts(
         }
     };
 
-    let filtered: Vec<PostJoinedRow> = if let Some(tag) = filter.tag {
-        let target = norm_tag(tag);
-        rows.into_iter()
-            .filter(|r| post_has_tag(&r.tags, &target))
-            .skip(filter.offset.max(0) as usize)
-            .take(filter.limit.max(0) as usize)
-            .collect()
-    } else {
-        rows
-    };
-
-    Ok(filtered.into_iter().map(PostRead::from).collect())
+    Ok(rows.into_iter().map(PostRead::from).collect())
 }
 
 pub async fn get_post(pool: &DbPool, post_id: i32) -> Result<Option<PostRead>, sqlx::Error> {
@@ -1349,6 +1454,60 @@ pub async fn list_redirect_slugs(pool: &DbPool) -> Result<Vec<String>, sqlx::Err
                 .persistent(false)
                 .fetch_all(p)
                 .await
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_pattern_matches_whole_tag_and_escapes_wildcards() {
+        assert_eq!(tag_like_pattern("mato grosso do sul"), "%,mato grosso do sul,%");
+        assert_eq!(tag_like_pattern("100%_x\\y"), "%,100\\%\\_x\\\\y,%");
+        // GLOB metacharacters in the searched tag stay literal.
+        assert!(tag_glob("a*b?c").contains("[*]"));
+        assert!(tag_glob("a*b?c").contains("[?]"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_tag_glob_matches_json_csv_and_accents() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:")
+            .await
+            .expect("sqlite memory");
+        let cases: &[(&str, &str, i64)] = &[
+            // JSON array, hyphenated query normalized to spaces.
+            (r#"["Mato Grosso do Sul","Bonito"]"#, "mato-grosso-do-sul", 1),
+            // Whole-tag only: "sul" is not a tag of its own here.
+            (r#"["Mato Grosso do Sul","Bonito"]"#, "sul", 0),
+            // Accents/case in stored tag vs plain query.
+            (r#"["São Paulo","praia"]"#, "sao paulo", 1),
+            (r#"["praia","SÃO PAULO"]"#, "sao-paulo", 1),
+            (r#"["mato-grosso-do-sul"]"#, "mato grosso do sul", 1),
+            // Legacy CSV, with and without spaces.
+            ("bonito, mato grosso do sul", "mato grosso do sul", 1),
+            ("bonito,maragogi", "maragogi", 1),
+            ("bonito,maragogi", "bento", 0),
+            ("bonito", "bonito", 1),
+            ("sul de minas,bonito", "sul", 0),
+        ];
+        for (tags, query, expected) in cases {
+            let patterns = sqlite_tag_glob_patterns(&norm_tag(query));
+            let sql = format!(
+                "SELECT COUNT(*) FROM (SELECT ? AS tags) p WHERE {}",
+                patterns
+                    .iter()
+                    .map(|_| "p.tags GLOB ?")
+                    .collect::<Vec<_>>()
+                    .join(" OR ")
+            );
+            let mut q = sqlx::query_scalar::<sqlx::Sqlite, i64>(&sql).bind(tags);
+            for pattern in &patterns {
+                q = q.bind(pattern);
+            }
+            let count: i64 = q.fetch_one(&pool).await.expect("tag glob query");
+            assert_eq!(count, *expected, "tags={tags} query={query}");
         }
     }
 }

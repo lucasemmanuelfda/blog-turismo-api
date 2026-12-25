@@ -4,6 +4,14 @@ use crate::{
     db::DbPool, models::TopicQueueRow, services::slug::norm_text, timeutil::utcnow,
 };
 
+/// A topic that fails generation this many times is retired as 'failed'
+/// instead of blocking the head of the queue forever.
+pub const MAX_TOPIC_ATTEMPTS: i32 = 3;
+
+/// A 'processing' claim older than this is assumed abandoned (crash/restart
+/// mid-generation) and returned to the queue, counting as one failed attempt.
+pub const CLAIM_STALE_MINUTES: i64 = 30;
+
 pub const REGION_ORDER: &[&str] = &[
     "brasil",
     "europa",
@@ -125,11 +133,8 @@ pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
 ];
 
 pub fn canonical_topic_key(text: &str) -> String {
-    let mut s = norm_text(text);
-    if s.len() > 190 {
-        s.truncate(190);
-    }
-    s.trim().to_string()
+    let s = norm_text(text);
+    s.chars().take(190).collect::<String>().trim().to_string()
 }
 
 pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
@@ -152,6 +157,7 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
     let now = utcnow();
 
     for &(topic, destination, country, region, is_intl, iata) in GLOBAL_DESTINATIONS {
+        let topic: String = topic.chars().take(200).collect();
         let key = canonical_topic_key(&format!("{destination} {country}"));
         if key.is_empty() || !seen.insert(key.clone()) {
             continue;
@@ -162,7 +168,7 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
                     "INSERT INTO topic_queue (topic, canonical_key, destination, country, region, is_international, iata_code, status, created_at) \
                      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)",
                 )
-                .bind(topic)
+                .bind(&topic)
                 .bind(&key)
                 .bind(destination)
                 .bind(country)
@@ -179,7 +185,7 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
                      VALUES ($1, $2, $3, $4, $5, $6, $7, 'pending', $8)",
                 )
                 .persistent(false)
-                .bind(topic)
+                .bind(&topic)
                 .bind(&key)
                 .bind(destination)
                 .bind(country)
@@ -223,8 +229,9 @@ async fn pending_for_region(pool: &DbPool, region: &str) -> Result<Vec<TopicQueu
         DbPool::Sqlite(p) => {
             sqlx::query_as(
                 "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
-                 FROM topic_queue WHERE status = 'pending' AND region = ? ORDER BY id ASC LIMIT 10",
+                 FROM topic_queue WHERE status = 'pending' AND attempts < ? AND region = ? ORDER BY id ASC LIMIT 10",
             )
+            .bind(MAX_TOPIC_ATTEMPTS)
             .bind(region)
             .fetch_all(p)
             .await
@@ -232,9 +239,10 @@ async fn pending_for_region(pool: &DbPool, region: &str) -> Result<Vec<TopicQueu
         DbPool::Postgres(p) => {
             sqlx::query_as(
                 "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
-                 FROM topic_queue WHERE status = 'pending' AND region = $1 ORDER BY id ASC LIMIT 10",
+                 FROM topic_queue WHERE status = 'pending' AND attempts < $1 AND region = $2 ORDER BY id ASC LIMIT 10",
             )
             .persistent(false)
+            .bind(MAX_TOPIC_ATTEMPTS)
             .bind(region)
             .fetch_all(p)
             .await
@@ -243,11 +251,26 @@ async fn pending_for_region(pool: &DbPool, region: &str) -> Result<Vec<TopicQueu
 }
 
 async fn pending_any(pool: &DbPool) -> Result<Vec<TopicQueueRow>, sqlx::Error> {
-    let sql = "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
-               FROM topic_queue WHERE status = 'pending' ORDER BY id ASC LIMIT 10";
     match pool {
-        DbPool::Sqlite(p) => sqlx::query_as(sql).fetch_all(p).await,
-        DbPool::Postgres(p) => sqlx::query_as(sql).persistent(false).fetch_all(p).await,
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
+                 FROM topic_queue WHERE status = 'pending' AND attempts < ? ORDER BY id ASC LIMIT 10",
+            )
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .fetch_all(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "SELECT id, topic, canonical_key, destination, country, region, is_international, iata_code, status, post_id, created_at, used_at \
+                 FROM topic_queue WHERE status = 'pending' AND attempts < $1 ORDER BY id ASC LIMIT 10",
+            )
+            .persistent(false)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .fetch_all(p)
+            .await
+        }
     }
 }
 
@@ -255,14 +278,14 @@ pub async fn mark_topic_skipped(pool: &DbPool, queue_id: i32) -> Result<(), sqlx
     let now = utcnow();
     match pool {
         DbPool::Sqlite(p) => {
-            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = ? WHERE id = ?")
+            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = ? WHERE id = ? AND status IN ('pending', 'processing')")
                 .bind(now)
                 .bind(queue_id)
                 .execute(p)
                 .await?;
         }
         DbPool::Postgres(p) => {
-            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = $1 WHERE id = $2")
+            sqlx::query("UPDATE topic_queue SET status = 'skipped', used_at = $1 WHERE id = $2 AND status IN ('pending', 'processing')")
                 .persistent(false)
                 .bind(now)
                 .bind(queue_id)
@@ -282,7 +305,7 @@ pub async fn mark_topic_generated(
     match pool {
         DbPool::Sqlite(p) => {
             sqlx::query(
-                "UPDATE topic_queue SET status = 'generated', post_id = ?, used_at = ? WHERE id = ?",
+                "UPDATE topic_queue SET status = 'generated', post_id = ?, used_at = ? WHERE id = ? AND status IN ('pending', 'processing')",
             )
             .bind(post_id)
             .bind(now)
@@ -292,7 +315,7 @@ pub async fn mark_topic_generated(
         }
         DbPool::Postgres(p) => {
             sqlx::query(
-                "UPDATE topic_queue SET status = 'generated', post_id = $1, used_at = $2 WHERE id = $3",
+                "UPDATE topic_queue SET status = 'generated', post_id = $1, used_at = $2 WHERE id = $3 AND status IN ('pending', 'processing')",
             )
             .persistent(false)
             .bind(post_id)
@@ -305,33 +328,183 @@ pub async fn mark_topic_generated(
     Ok(())
 }
 
+/// Retires a topic immediately as 'failed', counting the attempt.
 pub async fn mark_topic_failed(pool: &DbPool, queue_id: i32) -> Result<(), sqlx::Error> {
     let now = utcnow();
     match pool {
         DbPool::Sqlite(p) => {
-            sqlx::query("UPDATE topic_queue SET status = 'failed', used_at = ? WHERE id = ?")
-                .bind(now)
-                .bind(queue_id)
-                .execute(p)
-                .await?;
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'failed', attempts = attempts + 1, used_at = ? \
+                 WHERE id = ? AND status IN ('pending', 'processing')",
+            )
+            .bind(now)
+            .bind(queue_id)
+            .execute(p)
+            .await?;
         }
         DbPool::Postgres(p) => {
-            sqlx::query("UPDATE topic_queue SET status = 'failed', used_at = $1 WHERE id = $2")
-                .persistent(false)
-                .bind(now)
-                .bind(queue_id)
-                .execute(p)
-                .await?;
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'failed', attempts = attempts + 1, used_at = $1 \
+                 WHERE id = $2 AND status IN ('pending', 'processing')",
+            )
+            .persistent(false)
+            .bind(now)
+            .bind(queue_id)
+            .execute(p)
+            .await?;
         }
     }
     Ok(())
 }
 
-/// Selects the next pending destination using regional round-robin, skipping cannibalizing topics.
+/// Records one failed generation attempt atomically: increments the counter,
+/// returns the topic to 'pending' for the next window, or retires it as
+/// 'failed' once MAX_TOPIC_ATTEMPTS is reached. Returns (attempts, exhausted),
+/// or None if the topic was no longer pending/processing.
+pub async fn record_topic_failure(
+    pool: &DbPool,
+    queue_id: i32,
+) -> Result<Option<(i32, bool)>, sqlx::Error> {
+    let now = utcnow();
+    let row: Option<(i32, String)> = match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "UPDATE topic_queue SET attempts = attempts + 1, \
+                 status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END, \
+                 used_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE NULL END \
+                 WHERE id = ? AND status IN ('pending', 'processing') \
+                 RETURNING attempts, status",
+            )
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(now)
+            .bind(queue_id)
+            .fetch_optional(p)
+            .await?
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "UPDATE topic_queue SET attempts = attempts + 1, \
+                 status = CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'pending' END, \
+                 used_at = CASE WHEN attempts + 1 >= $1 THEN $2 ELSE NULL END \
+                 WHERE id = $3 AND status IN ('pending', 'processing') \
+                 RETURNING attempts, status",
+            )
+            .persistent(false)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(now)
+            .bind(queue_id)
+            .fetch_optional(p)
+            .await?
+        }
+    };
+    Ok(row.map(|(attempts, status)| (attempts, status == "failed")))
+}
+
+/// Atomically claims one pending topic ('pending' -> 'processing'). Only the
+/// caller whose UPDATE matches gets the row back; concurrent callers get
+/// None and must move on to another candidate. used_at doubles as claim time.
+pub async fn claim_topic(
+    pool: &DbPool,
+    queue_id: i32,
+) -> Result<Option<TopicQueueRow>, sqlx::Error> {
+    let now = utcnow();
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_as(
+                "UPDATE topic_queue SET status = 'processing', used_at = ? \
+                 WHERE id = ? AND status = 'pending' AND attempts < ? \
+                 RETURNING id, topic, canonical_key, destination, country, region, \
+                 is_international, iata_code, status, post_id, created_at, used_at",
+            )
+            .bind(now)
+            .bind(queue_id)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .fetch_optional(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_as(
+                "UPDATE topic_queue SET status = 'processing', used_at = $1 \
+                 WHERE id = $2 AND status = 'pending' AND attempts < $3 \
+                 RETURNING id, topic, canonical_key, destination, country, region, \
+                 is_international, iata_code, status, post_id, created_at, used_at",
+            )
+            .persistent(false)
+            .bind(now)
+            .bind(queue_id)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .fetch_optional(p)
+            .await
+        }
+    }
+}
+
+/// Housekeeping before picking: retire exhausted pending topics and reclaim
+/// stale 'processing' claims (counting the abandoned claim as an attempt, so
+/// a crash loop also stops after MAX_TOPIC_ATTEMPTS).
+async fn sweep_queue(pool: &DbPool) -> Result<(), sqlx::Error> {
+    let now = utcnow();
+    let stale_before = now - chrono::Duration::minutes(CLAIM_STALE_MINUTES);
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'failed', used_at = COALESCE(used_at, ?) \
+                 WHERE status = 'pending' AND attempts >= ?",
+            )
+            .bind(now)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .execute(p)
+            .await?;
+            sqlx::query(
+                "UPDATE topic_queue SET attempts = attempts + 1, \
+                 status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END, \
+                 used_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE NULL END \
+                 WHERE status = 'processing' AND (used_at IS NULL OR used_at < ?)",
+            )
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(now)
+            .bind(stale_before)
+            .execute(p)
+            .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query(
+                "UPDATE topic_queue SET status = 'failed', used_at = COALESCE(used_at, $1) \
+                 WHERE status = 'pending' AND attempts >= $2",
+            )
+            .persistent(false)
+            .bind(now)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .execute(p)
+            .await?;
+            sqlx::query(
+                "UPDATE topic_queue SET attempts = attempts + 1, \
+                 status = CASE WHEN attempts + 1 >= $1 THEN 'failed' ELSE 'pending' END, \
+                 used_at = CASE WHEN attempts + 1 >= $1 THEN $2 ELSE NULL END \
+                 WHERE status = 'processing' AND (used_at IS NULL OR used_at < $3)",
+            )
+            .persistent(false)
+            .bind(MAX_TOPIC_ATTEMPTS)
+            .bind(now)
+            .bind(stale_before)
+            .execute(p)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Selects and atomically claims ('processing') the next pending destination
+/// using regional round-robin, skipping cannibalizing topics. The caller must
+/// resolve the claim with mark_topic_generated or record_topic_failure;
+/// abandoned claims are reclaimed by sweep_queue after CLAIM_STALE_MINUTES.
 pub async fn pick_next_topic(
     pool: &DbPool,
     skip_cannibalizing: bool,
 ) -> Result<Option<TopicQueueRow>, sqlx::Error> {
+    sweep_queue(pool).await?;
     let last_region = last_generated_region(pool).await?;
     let start_idx = last_region
         .as_deref()
@@ -360,7 +533,10 @@ pub async fn pick_next_topic(
                 mark_topic_skipped(pool, item.id).await?;
                 continue;
             }
-            return Ok(Some(item));
+            // Atomic claim: if another run grabbed it first, try the next.
+            if let Some(claimed) = claim_topic(pool, item.id).await? {
+                return Ok(Some(claimed));
+            }
         }
     }
 
@@ -376,7 +552,9 @@ pub async fn pick_next_topic(
             mark_topic_skipped(pool, item.id).await?;
             continue;
         }
-        return Ok(Some(item));
+        if let Some(claimed) = claim_topic(pool, item.id).await? {
+            return Ok(Some(claimed));
+        }
     }
 
     Ok(None)

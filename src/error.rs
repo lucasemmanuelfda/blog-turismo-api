@@ -71,7 +71,17 @@ impl IntoResponse for AppError {
         let status = self.status_code();
         let detail = self.to_string();
         if status.is_server_error() {
+            // Log the real cause server-side; never leak internals
+            // (sqlx/provider details) to the client.
             tracing::error!(%status, detail = %detail, "HTTP error response");
+            let public = if status == StatusCode::BAD_GATEWAY {
+                "Serviço externo indisponível, tente novamente mais tarde"
+            } else if status == StatusCode::SERVICE_UNAVAILABLE {
+                "Serviço temporariamente indisponível, tente novamente mais tarde"
+            } else {
+                "Erro interno, tente novamente mais tarde"
+            };
+            return (status, Json(json!({ "detail": public }))).into_response();
         }
         (status, Json(json!({ "detail": detail }))).into_response()
     }

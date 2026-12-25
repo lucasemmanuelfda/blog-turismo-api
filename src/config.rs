@@ -50,7 +50,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            environment: "development".to_string(),
+            environment: String::new(),
             host: "0.0.0.0".to_string(),
             port: 8000,
             admin_key: String::new(),
@@ -94,6 +94,15 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// True only when ENVIRONMENT was explicitly set to a dev-like value.
+    /// Unset environment is NOT dev (fail-closed defaults).
+    pub fn is_explicit_dev(&self) -> bool {
+        matches!(
+            self.environment.trim().to_ascii_lowercase().as_str(),
+            "development" | "dev" | "test" | "local"
+        )
+    }
+
     pub fn from_env() -> Self {
         let _ = dotenvy::dotenv();
         let mut s = Self::default();

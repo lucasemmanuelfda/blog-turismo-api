@@ -13,3 +13,8 @@ supabase/.branches/
 gha-creds-*.json
 PageSpeed Insights.html
 PageSpeed Insights_files/
+
+.dev.vars
+.env.*
+*.pem
+*.key

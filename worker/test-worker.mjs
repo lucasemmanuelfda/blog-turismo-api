@@ -397,7 +397,8 @@ async function run() {
   check("sitemap lastmod sem horario", !/T\d{2}/.test(sm));
   check("sitemap sobre", sm.includes("<loc>" + SITE + "/sobre</loc>"));
   check("sitemap privacidade", sm.includes("<loc>" + SITE + "/privacidade</loc>"));
-  check("sitemap page 2", sm.includes("<loc>" + SITE + "/page/2/</loc>"));
+  check("sitemap sem paginacao", !sm.includes("/page/")); // paginacao fora do sitemap (auditoria)
+  check("sitemap categorias", sm.includes("<loc>" + SITE + "/categorias</loc>") && sm.includes("<loc>" + SITE + "/categoria/roteiros/</loc>"));
   check("sitemap tag gramado", sm.includes("<loc>" + SITE + "/tag/gramado/</loc>"));
   check("sitemap tag acentuada encoded", sm.includes("<loc>" + SITE + "/tag/serra-ga%C3%BAcha/</loc>"));
   check("sitemap sem changefreq", !sm.includes("<changefreq>"));
@@ -654,9 +655,13 @@ async function run() {
   const kvHit = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
   check("fase4 kv cache miss depois hit", kvMiss.status === 200 && kvHit.status === 200 && kvHit.headers.get("X-Cache") === "KV-HIT");
 
-  // Remove chave primaria KV e simula erro 502 da API -> deve retornar KV-STALE
-  for (const k of [...kvMap.keys()]) {
-    if (k.startsWith("kv:v11:")) kvMap.delete(k);
+  // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
+  for (const [k, v] of [...kvMap.entries()]) {
+    if (k.startsWith("kv:v13:")) {
+      const entry = JSON.parse(v);
+      entry.ts = Date.now() - 7 * 60 * 60 * 1000;
+      kvMap.set(k, JSON.stringify(entry));
+    }
   }
   const origFetchKv = globalThis.fetch;
   globalThis.fetch = async () => jsonResponse({ detail: "Render down" }, 502);
@@ -781,6 +786,55 @@ async function run() {
   const simLegacy = runConsentSim("legacy_v1");
   simLegacy.fireReady();
   check("ga4 sim valor legado reabre banner", simLegacy.banner.hidden === false && simLegacy.appendedScripts.length === 0);
+
+  // ===== Auditoria: erros de API, paginacao, decode, escape, disclosure =====
+  const page1Res = await worker.fetch(new Request(SITE + "/page/1/"), {}, {});
+  check("audit page/1 301 home", page1Res.status === 301 && page1Res.headers.get("Location") === SITE + "/");
+  const page99Res = await worker.fetch(new Request(SITE + "/page/99/"), {}, {});
+  check("audit pagina vazia 404", page99Res.status === 404);
+  const buscaRes = await worker.fetch(new Request(SITE + "/buscar"), {}, {});
+  check("audit buscar no-store", (buscaRes.headers.get("Cache-Control") || "").includes("no-store"));
+  const badDecodeRes = await worker.fetch(new Request(SITE + "/tag/%E0%A4%A/"), {}, {});
+  check("audit decode invalido 404 sem crash", badDecodeRes.status === 404);
+  const wlAuditRes = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), { TRAVELPAYOUTS_WHITELABEL_URL: "https://exemplo.com/buscar" }, {});
+  const wlAuditHtml = await wlAuditRes.text();
+  check("audit disclosure com bloco afiliado", wlAuditHtml.includes("aff-disclosure"));
+
+  const origFetchAudit = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const u = String(input);
+    if (u.includes("/posts/link-amp")) return jsonResponse({ ...fakePost(), slug: "link-amp", content: "Veja [site](https://exemplo.com/?a=1&b=2) agora." });
+    return jsonResponse({ error: "boom" }, 500);
+  };
+  const ampHtml = await (await worker.fetch(new Request(SITE + "/post/link-amp/"), {}, {})).text();
+  check("audit link markdown sem escape duplo", ampHtml.includes('href="https://exemplo.com/?a=1&amp;b=2"') && !ampHtml.includes("&amp;amp;"));
+  for (const rota of ["/post/qualquer/", "/sitemap.xml", "/feed.xml", "/llms.txt", "/tag/gramado/", "/categorias", "/categoria/roteiros/", "/buscar?q=gramado"]) {
+    const r = await worker.fetch(new Request(SITE + rota), {}, {});
+    check("audit API 500 vira 503 no-store " + rota, r.status === 503 && (r.headers.get("Cache-Control") || "").includes("no-store"));
+  }
+  globalThis.fetch = async () => jsonResponse({ error: "not found" }, 404);
+  const nfAuditRes = await worker.fetch(new Request(SITE + "/post/nao-existe/"), {}, {});
+  check("audit API 404 continua 404", nfAuditRes.status === 404);
+  globalThis.fetch = origFetchAudit;
+
+  // ===== Item 10: /post/sem-titulo/ = 410 Gone e fora do sitemap =====
+  fetchedApiUrls.length = 0;
+  const goneRes = await worker.fetch(new Request(SITE + "/post/sem-titulo/"), {}, {});
+  check("sem-titulo 410 Gone", goneRes.status === 410);
+  check("sem-titulo noindex", goneRes.headers.get("X-Robots-Tag") === "noindex, follow");
+  const goneNoSlashRes = await worker.fetch(new Request(SITE + "/post/sem-titulo"), {}, {});
+  check("sem-titulo sem barra final 410", goneNoSlashRes.status === 410);
+  check("sem-titulo nao consulta a API", !fetchedApiUrls.some((u) => u.includes("/posts/sem-titulo")));
+
+  // Mesmo se a API ainda listar o post publicado, o sitemap não pode incluí-lo.
+  posts.push({ ...fakePost(), id: 999, slug: "sem-titulo", title: "Sem título" });
+  try {
+    const smGone = await (await worker.fetch(new Request(SITE + "/sitemap.xml"), {}, {})).text();
+    check("sitemap sem sem-titulo", !smGone.includes("/post/sem-titulo/"));
+    check("sitemap mantem posts validos apos filtro", smGone.includes("/post/roteiro-de-3-dias-em-gramado/"));
+  } finally {
+    posts.pop();
+  }
 
   process.exit(failures ? 1 : 0);
 }

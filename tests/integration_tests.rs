@@ -127,8 +127,11 @@ async fn health_and_head_endpoints() {
     assert_eq!(st_blog, StatusCode::OK);
     let bj: Value = serde_json::from_str(&blog_body).unwrap();
     assert_eq!(bj["status"], "problema");
-    assert_eq!(bj["ia_configurada"], false);
-    assert!(bj["problemas"].as_array().unwrap().len() >= 2);
+    // Public health is reduced: no internal config/problem details leak.
+    assert!(bj.get("ia_configurada").is_none());
+    assert!(bj.get("problemas").is_none());
+    assert!(bj["posts"]["published"].is_number());
+    assert!(bj["fila_temas"]["pending"].is_number());
 }
 
 #[tokio::test]

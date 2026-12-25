@@ -12,7 +12,7 @@ use url::Url;
 use crate::{
     crud::{self, ListPostsFilter},
     db::DbPool,
-    schemas::PostRead,
+    schemas::{PostRead, PostStatus, StructuredMeta, TravelMeta},
     services::{
         images::{is_image_url_live, ATTRIBUTION, BAD_TERMS},
         slug::norm_text,
@@ -748,6 +748,110 @@ pub fn autofix_content(content: &str, title: &str) -> (String, Vec<String>) {
     }
 
     (final_text, actions)
+}
+
+/// posts.title / topic_queue.topic are VARCHAR(200); longer titles make
+/// PostgreSQL reject the INSERT, so truncate by chars (never mid-codepoint).
+pub const MAX_TITLE_CHARS: usize = 200;
+
+pub fn truncate_title(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.chars().count() <= MAX_TITLE_CHARS {
+        return trimmed.to_string();
+    }
+    trimmed
+        .chars()
+        .take(MAX_TITLE_CHARS)
+        .collect::<String>()
+        .trim_end()
+        .to_string()
+}
+
+/// Issue keys that must keep a generated post as draft instead of publishing.
+/// Deliberately NOT blocking: `missing_structured_todos` (the AI prompt never
+/// asks for budget_estimate, so blocking on it would stop all publishing),
+/// `deterministic_meta` (mostly non-HTTPS research sources) and
+/// `missing_category` (auto-classified before creation). Those stay visible
+/// in the self-audit report as advisory issues.
+pub const PUBLISH_BLOCKING_ISSUES: &[&str] = &[
+    "multiple_h1",
+    "raw_markdown",
+    "broken_table",
+    "image_issues",
+    "blocked_affiliate",
+    "generic_search_link",
+    "broken_link",
+    "fallback_content",
+];
+
+/// Blocking issues of a validation result, formatted "key: detail".
+pub fn publish_blocking_issues(result: &ValidationResult) -> Vec<String> {
+    result
+        .issues
+        .iter()
+        .filter(|(key, _)| PUBLISH_BLOCKING_ISSUES.contains(&key.as_str()))
+        .flat_map(|(key, msgs)| msgs.iter().map(move |m| format!("{key}: {m}")))
+        .collect()
+}
+
+pub fn is_publishable(result: &ValidationResult) -> bool {
+    publish_blocking_issues(result).is_empty()
+}
+
+/// Validates a not-yet-persisted candidate (offline checks only, no link
+/// probing) so the caller can downgrade scheduled/published to draft.
+pub async fn validate_candidate(
+    title: &str,
+    content: &str,
+    cover_image: Option<&str>,
+    category_id: Option<i32>,
+    structured_meta: &StructuredMeta,
+    travel_meta: &TravelMeta,
+) -> ValidationResult {
+    let now = utcnow();
+    let candidate = PostRead {
+        id: 0,
+        title: title.to_string(),
+        slug: String::new(),
+        summary: String::new(),
+        content: content.to_string(),
+        cover_image: cover_image.map(str::to_string),
+        image_prompt: None,
+        status: PostStatus::Draft,
+        scheduled_at: None,
+        published_at: None,
+        keywords: Vec::new(),
+        tags: Vec::new(),
+        kit_recommendations: Vec::new(),
+        travel_meta: travel_meta.clone(),
+        structured_meta: structured_meta.clone(),
+        meta_title: String::new(),
+        meta_description: String::new(),
+        is_ai_generated: true,
+        created_at: now,
+        updated_at: now,
+        category_id,
+        category: None,
+        related_post: None,
+    };
+    validate_post(&candidate, false, None).await
+}
+
+/// Autofixes a persisted post in place (persisting the fixed content) and
+/// validates it offline. Callers publish only when `is_publishable` holds;
+/// otherwise the post stays draft for manual review.
+pub async fn autofix_and_validate_post(
+    pool: &DbPool,
+    post: &mut PostRead,
+) -> Result<(Vec<String>, ValidationResult), sqlx::Error> {
+    let (fixed, actions) = autofix_content(&post.content, &post.title);
+    if !actions.is_empty() && fixed != post.content {
+        crud::set_post_content_and_cover(pool, post.id, &fixed, post.cover_image.as_deref())
+            .await?;
+        post.content = fixed;
+    }
+    let result = validate_post(post, false, None).await;
+    Ok((actions, result))
 }
 
 pub async fn run_self_audit(
