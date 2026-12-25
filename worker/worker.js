@@ -2010,15 +2010,21 @@ export default {
     const method = (request.method || "GET").toUpperCase();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v11";
-    const hasNoCacheParam = url.pathname === "/buscar";
-    const isCacheable = method === "GET" && !path.startsWith("/admin") && !hasNoCacheParam;
+    const CACHE_VERSION = "v12";
+    // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
+    // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
+    const isKnownRoute = path === "/" || path === "" ||
+      /^\/(post|tag|categoria|destino|page)\//.test(path) ||
+      ["/sitemap.xml", "/robots.txt", "/feed.xml", "/rss.xml", "/llms.txt",
+       "/categorias", "/categorias/", "/sobre", "/sobre/", "/privacidade",
+       "/privacidade/", "/transparencia", "/transparencia/"].includes(path);
+    const isCacheable = method === "GET" && isKnownRoute && !url.search;
     const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
     const kvCache = (isCacheable && env?.BLOG_CACHE && typeof env.BLOG_CACHE.get === "function" && typeof env.BLOG_CACHE.put === "function")
       ? env.BLOG_CACHE
       : null;
-    const kvPrimaryKey = `kv:${CACHE_VERSION}:${path}${url.search}`;
-    const kvStaleKey = `kv-stale:${CACHE_VERSION}:${path}${url.search}`;
+    const kvKey = `kv:${CACHE_VERSION}:${path}`;
+    const KV_FRESH_MS = 6 * 60 * 60 * 1000; // 6h fresco; depois serve stale em erro
     let cacheKey = null;
     let fallbackKey = null;
 
@@ -2035,30 +2041,26 @@ export default {
       } catch (_) {}
     }
 
+    let kvEntry = null;
     if (kvCache) {
       try {
-        const rawKv = await kvCache.get(kvPrimaryKey);
+        const rawKv = await kvCache.get(kvKey);
         if (rawKv) {
-          const parsedKv = JSON.parse(rawKv);
-          const kvHeaders = new Headers(parsedKv.headers || {});
-          kvHeaders.set("X-Cache", "KV-HIT");
-          return new Response(parsedKv.body || "", { status: 200, headers: kvHeaders });
+          kvEntry = JSON.parse(rawKv);
+          if (kvEntry.ts && Date.now() - kvEntry.ts < KV_FRESH_MS) {
+            const kvHeaders = new Headers(kvEntry.headers || {});
+            kvHeaders.set("X-Cache", "KV-HIT");
+            return new Response(kvEntry.body || "", { status: 200, headers: kvHeaders });
+          }
         }
       } catch (_) {}
     }
 
     const readKvStale = async () => {
-      if (!kvCache) return null;
-      try {
-        const rawStale = await kvCache.get(kvStaleKey);
-        if (!rawStale) return null;
-        const parsed = JSON.parse(rawStale);
-        const h = new Headers(parsed.headers || {});
-        h.set("X-Cache", "KV-STALE");
-        return new Response(parsed.body || "", { status: 200, headers: h });
-      } catch (_) {
-        return null;
-      }
+      if (!kvEntry) return null;
+      const h = new Headers(kvEntry.headers || {});
+      h.set("X-Cache", "KV-STALE");
+      return new Response(kvEntry.body || "", { status: 200, headers: h });
     };
 
     let res;
@@ -2111,9 +2113,9 @@ export default {
         try {
           const cloneTextPromise = res.clone().text().then(async (bodyText) => {
             const hdrObj = Object.fromEntries(res.headers.entries());
-            const payload = JSON.stringify({ body: bodyText, headers: hdrObj });
-            await kvCache.put(kvPrimaryKey, payload, { expirationTtl: 3600 });
-            await kvCache.put(kvStaleKey, payload, { expirationTtl: 604800 });
+            const payload = JSON.stringify({ body: bodyText, headers: hdrObj, ts: Date.now() });
+            // 1 put só, guardado 7 dias (fresco por 6h, stale depois disso)
+            await kvCache.put(kvKey, payload, { expirationTtl: 604800 });
           });
           if (ctx?.waitUntil) ctx.waitUntil(cloneTextPromise);
           else await cloneTextPromise;

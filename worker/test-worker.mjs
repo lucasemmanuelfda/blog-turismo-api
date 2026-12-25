@@ -654,9 +654,13 @@ async function run() {
   const kvHit = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
   check("fase4 kv cache miss depois hit", kvMiss.status === 200 && kvHit.status === 200 && kvHit.headers.get("X-Cache") === "KV-HIT");
 
-  // Remove chave primaria KV e simula erro 502 da API -> deve retornar KV-STALE
-  for (const k of [...kvMap.keys()]) {
-    if (k.startsWith("kv:v11:")) kvMap.delete(k);
+  // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
+  for (const [k, v] of [...kvMap.entries()]) {
+    if (k.startsWith("kv:v12:")) {
+      const entry = JSON.parse(v);
+      entry.ts = Date.now() - 7 * 60 * 60 * 1000;
+      kvMap.set(k, JSON.stringify(entry));
+    }
   }
   const origFetchKv = globalThis.fetch;
   globalThis.fetch = async () => jsonResponse({ detail: "Render down" }, 502);
