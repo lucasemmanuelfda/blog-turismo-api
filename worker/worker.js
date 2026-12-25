@@ -16,6 +16,7 @@ import {
   HOTEL_BOOKING_ENABLED,
   injectContextualAffiliates,
   renderHotelBookingBlock,
+  renderDisclosureBanner,
   renderSummaryBookingBox,
   renderWhiteLabelSlot,
 } from "./affiliates.js";
@@ -181,6 +182,16 @@ function esc(s) {
     .replace(/'/g, "&#39;");
 }
 
+function safeDecode(v) {
+  try { return decodeURIComponent(v); } catch (e) { console.error("decodeURIComponent invalido:", v, e); return null; }
+}
+function unavailable(msg = "Serviço temporariamente indisponível") {
+  return new Response(msg, { status: 503, headers: secured({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }) });
+}
+function unescapeHtml(s) {
+  return String(s || "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+}
+
 // Google só aceita lastmod em YYYY-MM-DD (ou datetime W3C com fuso).
 // A API devolve "2026-09-08T00:36:38.597165" (sem fuso); normalizamos para a data.
 function sitemapDate(s) {
@@ -296,12 +307,12 @@ function mdToHtml(md, toc, postTitle = "") {
   const inlineSafe = (s) =>
     esc(s)
       .replace(/!\[([^\]]*)\]\(([^)]+)\)/g, ($0, alt, src) => {
-        const cleanSrc = cleanImageUrl(src);
-        return `<img src="${esc(thumb(cleanSrc))}"${imgSrcsetAttr(cleanSrc)} alt="${esc(descriptiveAlt(alt, postTitle))}" width="960" height="540" loading="lazy" decoding="async" />`;
+        const cleanSrc = cleanImageUrl(unescapeHtml(src));
+        return `<img src="${esc(thumb(cleanSrc))}"${imgSrcsetAttr(cleanSrc)} alt="${esc(descriptiveAlt(unescapeHtml(alt), postTitle))}" width="960" height="540" loading="lazy" decoding="async" />`;
       })
       .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
       .replace(/\*(.+?)\*/g, "<em>$1</em>")
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (m, t, href) => `<a href="${esc(href)}" rel="nofollow noopener">${esc(t)}</a>`);
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (m, t, href) => `<a href="${esc(unescapeHtml(href))}" rel="nofollow noopener">${t}</a>`); // t ja escapado por esc(s); href desescapa &amp; antes de re-escapar
 
   while (i < lines.length) {
     const l = lines[i];
@@ -1034,13 +1045,14 @@ function postJsonLd(a, origin = SITE_ORIGIN) {
 async function fetchWithRetry(url, options = {}, retries = 2) {
   for (let i = 0; i <= retries; i++) {
     try {
-      const res = await fetch(url, options);
+      const res = await fetch(url, { signal: AbortSignal.timeout(9000), ...options });
       if ([502, 503, 504].includes(res.status) && i < retries) {
         await new Promise((r) => setTimeout(r, 500 * (i + 1)));
         continue;
       }
       return res;
     } catch (err) {
+      console.error("fetch API falhou:", url, err);
       if (i < retries) {
         await new Promise((r) => setTimeout(r, 500 * (i + 1)));
         continue;
@@ -1064,14 +1076,10 @@ async function fetchPosts(limit = 30, offset = 0, extraParams = {}) {
 }
 
 async function fetchCategories() {
-  try {
-    const res = await fetchWithRetry(`${API_BASE_URL}/categories`, { headers: { Accept: "application/json" } });
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data) ? data : [];
-  } catch {
-    return [];
-  }
+  const res = await fetchWithRetry(`${API_BASE_URL}/categories`, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error("API categories " + res.status);
+  const data = await res.json();
+  return Array.isArray(data) ? data : [];
 }
 
 async function fetchAllPosts() {
@@ -1090,10 +1098,9 @@ async function fetchPost(slug) {
   const u = `${API_BASE_URL}/posts/${encodeURIComponent(slug)}`;
   const res = await fetchWithRetry(u, { headers: { Accept: "application/json" } });
   if (!res.ok) {
-    if ([502, 503, 504].includes(res.status)) {
-      throw new Error("API Cold Start: " + res.status);
-    }
-    return null;
+    if (res.status === 404) return null; // so 404 = artigo nao existe
+    console.error("API post erro:", res.status, slug);
+    throw new Error("API " + res.status);
   }
   const canonicalSlug = res.headers && typeof res.headers.get === "function" ? res.headers.get("X-Canonical-Slug") : null;
   const data = await res.json();
@@ -1111,6 +1118,7 @@ async function apiCall(path, { method = "GET", token, body } = {}) {
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
   return fetch(API_BASE_URL + path, {
+    signal: AbortSignal.timeout(9000),
     method,
     headers,
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
@@ -1194,6 +1202,7 @@ async function home(request, origin, pageNum = 1, env = {}) {
   try {
     all = await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
   } catch (e) {
+    console.error("home API falhou:", e);
     apiFailed = true;
     all = [];
   }
@@ -1204,6 +1213,9 @@ async function home(request, origin, pageNum = 1, env = {}) {
     });
   }
   const list = all.slice(0, HOME_PAGE_SIZE);
+  if (p > 1 && !list.length) {
+    return new Response("Página não encontrada", { status: 404, headers: secured({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }) });
+  }
   // Contagem exata só quando o fetch não satura (limit 50); se saturar, mostra a
   // página sem número, pois o total é desconhecido. ponytail: single-request pagination.
   const exact = all.length < 50;
@@ -1552,7 +1564,8 @@ function shareBarHtml(post, canonical, position = "bottom") {
 }
 
 async function postPage(request, origin, slug, env = {}) {
-  const resData = await fetchPost(slug);
+  let resData;
+  try { resData = await fetchPost(slug); } catch (e) { console.error("postPage API falhou:", slug, e); return unavailable(); }
   if (!resData) {
     return new Response("Artigo não encontrado", {
       status: 404,
@@ -1570,7 +1583,8 @@ async function postPage(request, origin, slug, env = {}) {
   let extraRelated = [];
   try {
     extraRelated = await fetchPosts(6, 0, { compact: "true" });
-  } catch {
+  } catch (e) {
+    console.error("related API falhou:", e);
     extraRelated = [];
   }
   const title = post.meta_title || post.title || DEFAULT_TITLE;
@@ -1588,6 +1602,8 @@ async function postPage(request, origin, slug, env = {}) {
   const content = injectContextualAffiliates(rawContent, post, env);
   const wlSlot = renderWhiteLabelSlot(post, env);
   const summaryBooking = renderSummaryBookingBox(post, env);
+  const hasAffBlock = /aff-box|wl-slot/.test(content + wlSlot + summaryBooking);
+  const affDisclosure = hasAffBlock && !content.includes("aff-disclosure") ? renderDisclosureBanner() : "";
   const kit = kitHtml(post);
   const tocList = toc.map((t) => `<li><a href="#${esc(t.id)}" class="text-decoration-none">${esc(t.text)}</a></li>`).join("");
   const tocMobileHtml = toc.length >= 2
@@ -1621,7 +1637,7 @@ async function postPage(request, origin, slug, env = {}) {
       ${quickSummaryHtml(post, toc[0]?.id || "")}
       ${tocMobileHtml}
       <div class="row g-4 layout">
-        <div class="col-lg-8 content">${content}${wlSlot}${summaryBooking}${officialSourcesHtml(post)}${authorBoxHtml(post)}</div>
+        <div class="col-lg-8 content">${affDisclosure}${content}${wlSlot}${summaryBooking}${officialSourcesHtml(post)}${authorBoxHtml(post)}</div>
         ${sidebarHtml}
       </div>
       ${relatedHtml(post, extraRelated)}
@@ -1656,8 +1672,9 @@ async function searchPage(request, origin, env = {}) {
   if (q) {
     try {
       results = await fetchPosts(30, 0, { compact: "true", q });
-    } catch {
-      results = [];
+    } catch (e) {
+      console.error("busca API falhou:", e);
+      return unavailable();
     }
   }
   const body = `<nav aria-label="breadcrumb"><ol class="breadcrumb">
@@ -1683,18 +1700,20 @@ ${q ? `<p class="small text-body-secondary mb-3">${results.length} resultado(s) 
       jsonld: blogJsonLd(origin),
     },
     env,
-    PUB_CACHE
+    { "Cache-Control": "no-store" } // busca fora do cache
   );
 }
 
 async function categoriesPage(request, origin, catSlug = "", env = {}) {
-  const categories = await fetchCategories();
+  let categories;
+  try { categories = await fetchCategories(); } catch (e) { console.error("categorias API falhou:", e); return unavailable(); }
   let posts = [];
   if (catSlug) {
     try {
       posts = await fetchPosts(30, 0, { compact: "true", category: catSlug });
-    } catch {
-      posts = [];
+    } catch (e) {
+      console.error("categoria API falhou:", catSlug, e);
+      return unavailable();
     }
   }
   const activeCat = categories.find((c) => c.slug === catSlug);
@@ -1734,7 +1753,8 @@ async function tagPage(request, origin, tag, env = {}) {
   try {
     posts = await fetchPosts(50, 0, { compact: "true", tag: pretty });
   } catch (e) {
-    // Fallback: página renderizada mesmo sem API
+    console.error("tag API falhou:", tag, e);
+    return unavailable();
   }
   const filtered = posts.filter((p) =>
     (p.tags || []).some((t) => {
@@ -1761,11 +1781,11 @@ async function tagPage(request, origin, tag, env = {}) {
       canonical: `${origin}/tag/${esc(slugTag(pretty))}/`,
       origin,
       body,
-      robots: filtered.length ? "index, follow" : "noindex, follow",
+      robots: filtered.length >= 3 ? "index, follow" : "noindex, follow",
       jsonld: blogJsonLd(origin),
     },
     env,
-    filtered.length ? PUB_CACHE : { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
+    filtered.length >= 3 ? PUB_CACHE : { ...PUB_CACHE, "X-Robots-Tag": "noindex, follow" }
   );
 }
 
@@ -1774,7 +1794,7 @@ async function tagPage(request, origin, tag, env = {}) {
 function handleSlugUrl(origin, path) {
   const slug = path.startsWith("/post/") ? path.slice(6) : path.replace(/^\//, "");
   if (!slug) return null;
-  return decodeURIComponent(slug.split("/")[0]);
+  return safeDecode(slug.split("/")[0]);
 }
 
 async function handleRoute(request, env, ctx, url, path, origin, method) {
@@ -1842,7 +1862,8 @@ Sitemap: ${origin}/sitemap.xml
           links += `\n- [${p.title}](${origin}/post/${p.slug}/)`;
         }
       } catch (e) {
-        // lista parcial se API indisponível
+        console.error("llms API falhou:", e);
+        return unavailable();
       }
       const body = `# Blog Turismo\n\n> ${DEFAULT_DESC}\n\n## Sobre\n\n- [Sobre](${origin}/sobre)\n- [Transparência](${origin}/transparencia)\n- [Privacidade](${origin}/privacidade)\n\n## Artigos\n\n${links}\n`;
       return new Response(body, { headers: secured({ "Content-Type": "text/markdown; charset=utf-8", ...PUB_CACHE }) });
@@ -1850,43 +1871,42 @@ Sitemap: ${origin}/sitemap.xml
 
     // Sitemap.xml — gerado dinamicamente a partir dos posts publicados
     if (path === "/sitemap.xml") {
-      let posts = [];
-      let links = "";
+      let posts, categories;
       try {
-        posts = await fetchAllPosts();
-        for (const p of posts) {
-          const mod = sitemapDate(p.updated_at || p.published_at);
-          const modTag = mod ? `<lastmod>${mod}</lastmod>` : "";
-          links += `<url><loc>${origin}/post/${esc(p.slug)}/</loc>${modTag}</url>`;
-        }
+        [posts, categories] = await Promise.all([fetchAllPosts(), fetchCategories()]);
       } catch (e) {
-        // sitemap com só páginas estáticas se API indisponível
+        console.error("sitemap API falhou:", e);
+        return unavailable();
       }
-      const totalPages = Math.max(1, Math.ceil(posts.length / HOME_PAGE_SIZE));
-      let paginationLinks = "";
+      let links = "";
+      for (const p of posts) {
+        const mod = sitemapDate(p.updated_at || p.published_at);
+        links += `<url><loc>${origin}/post/${esc(p.slug)}/</loc>${mod ? `<lastmod>${mod}</lastmod>` : ""}</url>`;
+      }
       const homeDate = sitemapDate(posts[0] && (posts[0].updated_at || posts[0].published_at));
       const homeModTag = homeDate ? `<lastmod>${homeDate}</lastmod>` : "";
-      for (let i = 2; i <= totalPages; i++) {
-        paginationLinks += `<url><loc>${origin}/page/${i}/</loc>${homeModTag}</url>`;
-      }
-      const tagSet = new Set();
-      for (const p of posts) {
-        for (const t of (p.tags || [])) {
-          const s = String(t).trim();
-          if (s) tagSet.add(s);
-        }
+      // Tags: deduplica por slug, ignora vazias, so >=3 posts (resto e noindex)
+      const tagCounts = new Map();
+      for (const p of posts) for (const t of (p.tags || [])) {
+        const name = String(t).trim();
+        if (!name) continue;
+        const slug = slugTag(name);
+        tagCounts.set(slug, (tagCounts.get(slug) || 0) + 1);
       }
       let tagLinks = "";
-      for (const t of tagSet) {
-        tagLinks += `<url><loc>${origin}/tag/${esc(slugTag(t))}/</loc></url>`;
-      }
+      for (const [slug, n] of tagCounts) if (n >= 3) tagLinks += `<url><loc>${origin}/tag/${esc(slug)}/</loc></url>`;
+      const catSlugs = new Set();
+      for (const c of categories || []) if (c && c.slug) catSlugs.add(String(c.slug).trim());
+      for (const p of posts) if (p.category && p.category.slug) catSlugs.add(String(p.category.slug).trim());
+      let catLinks = `<url><loc>${origin}/categorias</loc></url>`;
+      for (const slug of catSlugs) if (slug) catLinks += `<url><loc>${origin}/categoria/${esc(slug)}/</loc></url>`;
       const body = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>${origin}/</loc>${homeModTag}</url>
   <url><loc>${origin}/sobre</loc></url>
   <url><loc>${origin}/transparencia</loc></url>
   <url><loc>${origin}/privacidade</loc></url>
-${paginationLinks}${links}${tagLinks}</urlset>`;
+${catLinks}${links}${tagLinks}</urlset>`;
       return new Response(body, { headers: secured({ "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=86400, s-maxage=86400" }) });
     }
 
@@ -1901,7 +1921,8 @@ ${paginationLinks}${links}${tagLinks}</urlset>`;
           return p.status === "published" && pd && pd <= now;
         }).slice(0, 30);
       } catch (e) {
-        posts = [];
+        console.error("feed API falhou:", e);
+        return unavailable();
       }
       const items = posts.map(p => {
         const coverUrl = p.cover_image ? cleanImageUrl(p.cover_image) : "";
@@ -1933,11 +1954,11 @@ ${items}
     if (path === "/buscar" || path === "/buscar/") return searchPage(request, origin, env);
     if (path === "/categorias" || path === "/categorias/") return categoriesPage(request, origin, "", env);
     if (path.startsWith("/categoria/")) {
-      const catSlug = decodeURIComponent(path.slice("/categoria/".length).replace(/\/+$/, ""));
+      const catSlug = safeDecode(path.slice("/categoria/".length).replace(/\/+$/, ""));
       if (catSlug) return categoriesPage(request, origin, catSlug, env);
     }
     if (path.startsWith("/destino/")) {
-      const destSlug = decodeURIComponent(path.slice("/destino/".length).replace(/\/+$/, ""));
+      const destSlug = safeDecode(path.slice("/destino/".length).replace(/\/+$/, ""));
       if (destSlug) {
         return new Response(null, {
           status: 301,
@@ -1948,7 +1969,7 @@ ${items}
 
     // Página de tag: /tag/<tag>/
     if (path.startsWith("/tag/")) {
-      const tag = decodeURIComponent(path.slice("/tag/".length).replace(/\/+$/, ""));
+      const tag = safeDecode(path.slice("/tag/".length).replace(/\/+$/, ""));
       if (tag) return tagPage(request, origin, tag, env);
     }
 
@@ -1961,7 +1982,11 @@ ${items}
     // Paginação da home: /page/<n>/
     if (path.startsWith("/page/")) {
       const n = path.match(/^\/page\/(\d+)\/$/) || path.match(/^\/page\/(\d+)$/);
-      if (n) return home(request, origin, parseInt(n[1], 10), env);
+      if (n) {
+        const pageNum = parseInt(n[1], 10);
+        if (pageNum === 1) return new Response(null, { status: 301, headers: { Location: origin + "/" } });
+        return home(request, origin, pageNum, env);
+      }
       return new Response("Página não encontrada", {
         status: 404,
         headers: secured({ "Content-Type": "text/plain; charset=utf-8" }),
@@ -2010,7 +2035,7 @@ export default {
     const method = (request.method || "GET").toUpperCase();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v12";
+    const CACHE_VERSION = "v13";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||
@@ -2018,7 +2043,7 @@ export default {
       ["/sitemap.xml", "/robots.txt", "/feed.xml", "/rss.xml", "/llms.txt",
        "/categorias", "/categorias/", "/sobre", "/sobre/", "/privacidade",
        "/privacidade/", "/transparencia", "/transparencia/"].includes(path);
-    const isCacheable = method === "GET" && isKnownRoute && !url.search;
+    const isCacheable = method === "GET" && isKnownRoute && !url.search && path !== "/buscar" && path !== "/buscar/";
     const edgeCache = (typeof caches !== "undefined" && caches && caches.default) ? caches.default : null;
     const kvCache = (isCacheable && env?.BLOG_CACHE && typeof env.BLOG_CACHE.get === "function" && typeof env.BLOG_CACHE.put === "function")
       ? env.BLOG_CACHE
@@ -2067,6 +2092,7 @@ export default {
     try {
       res = await handleRoute(request, env, ctx, url, path, origin, method);
     } catch (err) {
+      console.error("handleRoute falhou:", path, err);
       if (isCacheable && edgeCache && fallbackKey) {
         try {
           const stale = await edgeCache.match(fallbackKey);
@@ -2079,7 +2105,7 @@ export default {
       }
       const kvStale = await readKvStale();
       if (kvStale) return kvStale;
-      throw err;
+      return unavailable();
     }
 
     if (isCacheable && res && [502, 503, 504].includes(res.status)) {
@@ -2129,8 +2155,9 @@ export default {
     // Mantém a API do Render free acordada (dorme ~15min de inatividade).
     // cron: */10 * * * *
     try {
-      await fetch("https://blog-turismo-api.onrender.com/health", { cf: { cacheTtl: 0 } });
+      await fetch("https://blog-turismo-api.onrender.com/health", { cf: { cacheTtl: 0 }, signal: AbortSignal.timeout(5000) });
     } catch (e) {
+      console.error("scheduled health falhou:", e);
       // falha isolada: o próximo run de 10min reverifica sozinho
     }
   },

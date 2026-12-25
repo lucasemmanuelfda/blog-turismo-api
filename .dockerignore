@@ -14,3 +14,7 @@ node_modules
 blog-memory.json
 trends-cache.json
 *.md
+
+.dev.vars
+*.pem
+*.key
