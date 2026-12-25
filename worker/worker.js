@@ -188,6 +188,28 @@ function safeDecode(v) {
 function unavailable(msg = "Serviço temporariamente indisponível") {
   return new Response(msg, { status: 503, headers: secured({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }) });
 }
+
+// Post lixo "sem-titulo" (gerado sem título): removido permanentemente.
+// 410 Gone (não 404) sinaliza ao Google/Bing para desindexar a URL de vez,
+// e o slug fica fora do sitemap mesmo se ainda existir publicado na API.
+const GONE_SLUG = "sem-titulo";
+function isGonePostPath(path) {
+  const m = String(path || "").match(/^\/post\/([^/]+)(?:\/.*)?$/);
+  if (!m) return false;
+  const slug = safeDecode(m[1]);
+  return !!slug && slug.toLowerCase() === GONE_SLUG;
+}
+function goneResponse() {
+  return new Response("Artigo removido", {
+    status: 410,
+    statusText: "Gone",
+    headers: secured({
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "public, max-age=86400, s-maxage=86400",
+      "X-Robots-Tag": "noindex, follow",
+    }),
+  });
+}
 function unescapeHtml(s) {
   return String(s || "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 }
@@ -1564,6 +1586,7 @@ function shareBarHtml(post, canonical, position = "bottom") {
 }
 
 async function postPage(request, origin, slug, env = {}) {
+  if (String(slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
   let resData;
   try { resData = await fetchPost(slug); } catch (e) { console.error("postPage API falhou:", slug, e); return unavailable(); }
   if (!resData) {
@@ -1574,12 +1597,14 @@ async function postPage(request, origin, slug, env = {}) {
     });
   }
   if (resData.redirect) {
+    if (String(resData.redirect).toLowerCase() === GONE_SLUG) return goneResponse();
     return new Response(null, {
       status: 301,
       headers: { Location: `${origin}/post/${encodeURIComponent(resData.redirect)}/` },
     });
   }
   const post = resData;
+  if (String(post.slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
   let extraRelated = [];
   try {
     extraRelated = await fetchPosts(6, 0, { compact: "true" });
@@ -1798,6 +1823,8 @@ function handleSlugUrl(origin, path) {
 }
 
 async function handleRoute(request, env, ctx, url, path, origin, method) {
+  // Post removido permanentemente: 410 antes de qualquer chamada à API.
+  if (isGonePostPath(path)) return goneResponse();
   // Rotas antigas/óbvias de painel não existem: 404 para não revelar o painel.
   if (path === "/admin" || path === "/admin/" || path === "/painel" ||
       path === "/painel/" || path === "/dashboard" || path === "/dashboard/") {
@@ -1878,6 +1905,8 @@ Sitemap: ${origin}/sitemap.xml
         console.error("sitemap API falhou:", e);
         return unavailable();
       }
+      // Slug removido (410) nunca entra no sitemap, mesmo se a API ainda o listar.
+      posts = posts.filter((p) => String(p?.slug || "").toLowerCase() !== GONE_SLUG);
       let links = "";
       for (const p of posts) {
         const mod = sitemapDate(p.updated_at || p.published_at);
@@ -2033,6 +2062,10 @@ export default {
     const path = url.pathname;
     const origin = (env && env.CUSTOM_DOMAIN) ? `https://${env.CUSTOM_DOMAIN}` : url.origin;
     const method = (request.method || "GET").toUpperCase();
+
+    // 410 antes do cache edge/KV: uma cópia antiga (200) do post removido
+    // não pode voltar a ser servida pelo fallback stale.
+    if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
     const CACHE_VERSION = "v13";

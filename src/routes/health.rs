@@ -8,7 +8,7 @@ use crate::{
     crud,
     error::AppError,
     state::AppState,
-    timeutil::{format_iso, utcnow},
+    timeutil::utcnow,
 };
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -45,52 +45,91 @@ pub async fn health_ready(State(state): State<AppState>) -> Result<Json<Value>, 
     }
 }
 
+/// Public summary of the stored `last_generation` payload: only whether it
+/// succeeded and when. The stored `detalhe` (raw provider/parse error) and
+/// any other internal field never leave the server.
+fn summarize_last_generation(raw: Option<&str>) -> Value {
+    let Some(parsed) = raw.and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+        return Value::Null;
+    };
+    let Some(ok) = parsed.get("ok").and_then(Value::as_bool) else {
+        return Value::Null;
+    };
+    let em = parsed
+        .get("em")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    match em {
+        Some(em) => json!({ "ok": ok, "em": em }),
+        None => json!({ "ok": ok }),
+    }
+}
+
+/// Public, reduced blog health: overall status, published/scheduled post
+/// counts, pending topic-queue count, and a summary of the last generation.
+/// Internal details (AI configuration, draft counts, problem descriptions,
+/// raw provider errors, latest post slug) are used only to compute `status`
+/// and are not exposed.
 pub async fn health_blog(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
-    let mut problemas: Vec<String> = Vec::new();
     let posts = crud::count_posts_by_status(&state.db).await?;
     let fila = crud::count_queue_by_status(&state.db).await?;
     let ultimo = crud::latest_published_post_summary(&state.db).await?;
-    let ultima_geracao = crud::get_setting(&state.db, "last_generation").await?;
+    let ultima_geracao_raw = crud::get_setting(&state.db, "last_generation").await?;
+    let ultima_geracao = summarize_last_generation(ultima_geracao_raw.as_deref());
 
-    if !state.ai.available() {
-        problemas.push("IA principal não configurada (AI_API_KEY/AI_MODEL)".to_string());
-    }
-    if fila.get("pending").copied().unwrap_or(0) == 0 {
-        problemas.push("Fila de temas sem nenhum tema pendente".to_string());
-    }
+    let pending = fila.get("pending").copied().unwrap_or(0)
+        + fila.get("processing").copied().unwrap_or(0);
     let drafts = posts.get("draft").copied().unwrap_or(0);
-    if drafts > 3 {
-        problemas.push(format!("{drafts} rascunhos acumulados sem publicar"));
-    }
-    let ultimo_post = match ultimo {
-        Some((slug, Some(published_at))) => {
-            if utcnow() - published_at > Duration::hours(30) {
-                problemas.push(format!(
-                    "Sem post novo há mais de 30h (último: {})",
-                    format_iso(&published_at)
-                ));
-            }
-            json!({
-                "slug": slug,
-                "published_at": format_iso(&published_at),
-            })
-        }
-        _ => Value::Null,
-    };
-    if let Some(ref gen) = ultima_geracao {
-        if gen.contains("\"ok\": false") || gen.contains("\"ok\":false") {
-            problemas.push(format!("Última geração falhou: {gen}"));
-        }
-    }
+    let last_generation_failed = ultima_geracao.get("ok").and_then(Value::as_bool) == Some(false);
+    let stale_last_post = matches!(
+        ultimo,
+        Some((_, Some(published_at))) if utcnow() - published_at > Duration::hours(30)
+    );
+
+    let problema = !state.ai.available()
+        || pending == 0
+        || drafts > 3
+        || stale_last_post
+        || last_generation_failed;
 
     Ok(Json(json!({
-        "status": if problemas.is_empty() { "ok" } else { "problema" },
-        "problemas": problemas,
-        "posts": posts,
-        "fila_temas": fila,
-        "ultimo_post": ultimo_post,
+        "status": if problema { "problema" } else { "ok" },
+        "posts": {
+            "published": posts.get("published").copied().unwrap_or(0),
+            "scheduled": posts.get("scheduled").copied().unwrap_or(0),
+        },
+        "fila_temas": {
+            "pending": pending,
+        },
         "ultima_geracao": ultima_geracao,
-        "ia_configurada": state.ai.available(),
-        "ia_reserva_configurada": state.ai.fallback_available(),
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_generation_summary_never_exposes_raw_detail() {
+        let raw = r#"{"ok": false, "em": "2026-12-25T10:00:00Z", "detalhe": "provider 429: quota exceeded for key abc"}"#;
+        let summary = summarize_last_generation(Some(raw));
+        assert_eq!(summary["ok"], false);
+        assert_eq!(summary["em"], "2026-12-25T10:00:00Z");
+        assert!(summary.get("detalhe").is_none());
+        assert!(!summary.to_string().contains("quota"));
+    }
+
+    #[test]
+    fn last_generation_summary_handles_missing_or_garbage() {
+        assert_eq!(summarize_last_generation(None), Value::Null);
+        assert_eq!(summarize_last_generation(Some("not json")), Value::Null);
+        assert_eq!(
+            summarize_last_generation(Some(r#"{"detalhe": "x"}"#)),
+            Value::Null
+        );
+        assert_eq!(
+            summarize_last_generation(Some(r#"{"ok": true}"#)),
+            json!({ "ok": true })
+        );
+    }
 }

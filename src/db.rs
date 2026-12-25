@@ -266,6 +266,7 @@ async fn migrate_sqlite(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             is_international BOOLEAN NOT NULL DEFAULT 1,
             iata_code VARCHAR(8) NOT NULL DEFAULT '',
             status VARCHAR(20) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
             post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
             created_at DATETIME NOT NULL,
             used_at DATETIME
@@ -301,6 +302,17 @@ async fn migrate_sqlite(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         if !existing_cols.iter().any(|c| c == col) {
             sqlx::query(alter_sql).execute(pool).await?;
         }
+    }
+
+    // topic_queue.attempts (retry counter) for databases created before it existed.
+    let queue_cols: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('topic_queue')")
+            .fetch_all(pool)
+            .await?;
+    if !queue_cols.iter().any(|c| c == "attempts") {
+        sqlx::query("ALTER TABLE topic_queue ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
     }
 
     for idx_sql in INDEX_SQL {
@@ -362,6 +374,7 @@ async fn migrate_postgres(pool: &PgPool) -> Result<(), sqlx::Error> {
             is_international BOOLEAN NOT NULL DEFAULT TRUE,
             iata_code VARCHAR(8) NOT NULL DEFAULT '',
             status VARCHAR(20) NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
             post_id INTEGER REFERENCES posts(id) ON DELETE SET NULL,
             created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
             used_at TIMESTAMP WITHOUT TIME ZONE
@@ -401,6 +414,14 @@ async fn migrate_postgres(pool: &PgPool) -> Result<(), sqlx::Error> {
             sqlx::query(alter_sql).persistent(false).execute(pool).await?;
         }
     }
+
+    // topic_queue.attempts (retry counter) for databases created before it existed.
+    sqlx::query(
+        "ALTER TABLE topic_queue ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0",
+    )
+    .persistent(false)
+    .execute(pool)
+    .await?;
 
     for idx_sql in INDEX_SQL {
         sqlx::query(idx_sql).persistent(false).execute(pool).await?;

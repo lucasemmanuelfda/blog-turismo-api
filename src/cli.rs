@@ -145,6 +145,21 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
         return google_indexing::run_index_google(&client, credentials, url, limit).await;
     }
 
+    // Fail-closed startup: an empty DATABASE_URL must never silently fall
+    // back to a local SQLite file outside explicit dev (ephemeral disk in
+    // production would lose every post on restart, looking "healthy").
+    if settings.database_url.trim().is_empty() && !settings.is_explicit_dev() {
+        return Err(
+            "DATABASE_URL vazia fora de dev explícito (defina DATABASE_URL ou ENVIRONMENT=development)"
+                .to_string(),
+        );
+    }
+    if settings.environment.eq_ignore_ascii_case("production")
+        && settings.database_url.trim().to_ascii_lowercase().starts_with("sqlite")
+    {
+        return Err("DATABASE_URL SQLite não é permitida em produção".to_string());
+    }
+
     let pool = db::connect(&settings.database_url)
         .await
         .map_err(|e| format!("Falha ao conectar ao banco: {e}"))?;
@@ -285,7 +300,7 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
                 iata_code: item.iata_code.clone(),
                 ..Default::default()
             };
-            let post = generate_and_persist_post(
+            let post_result = generate_and_persist_post(
                 &state,
                 PersistPostOptions {
                     topic: &item.topic,
@@ -297,12 +312,25 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
                     travel_meta_override: Some(tmeta),
                 },
             )
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+            let mut post = match post_result {
+                Ok(post) => post,
+                Err(e) => {
+                    let _ = destinations::record_topic_failure(&state.db, item.id).await;
+                    return Err(e.to_string());
+                }
+            };
             if crate::services::ai::is_fallback_content(&post.content) {
                 let _ = crud::delete_post(&state.db, post.id).await;
-                return Err("IA caiu no fallback; tema mantido pendente na fila.".to_string());
+                let _ = destinations::record_topic_failure(&state.db, item.id).await;
+                return Err("IA caiu no fallback; tentativa registrada na fila.".to_string());
             }
+            // Same publish gate as HTTP hourly: invalid stays draft.
+            let (_actions, validation) =
+                crate::services::validator::autofix_and_validate_post(&state.db, &mut post)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            let publish = publish && crate::services::validator::is_publishable(&validation);
             let final_post = if publish {
                 crud::publish_post(&state.db, post.id)
                     .await
@@ -450,7 +478,7 @@ pub async fn cmd_test_connections(pool: &DbPool, settings: &Settings) -> String 
     if !imgs.is_empty() {
         out.push_str("  [OK] Wikimedia Commons: OK (encontrada foto de teste)\n");
     } else {
-        out.push_str("  [AVISO] Wikimedia Commons: Nenhuma foto retornada (usando fallback Picsum)\n");
+        out.push_str("  [AVISO] Wikimedia Commons: Nenhuma foto retornada (sem foto real, sem imagem)\n");
     }
 
     out.push_str("\n[3/4] Provedor de Inteligencia Artificial:\n");

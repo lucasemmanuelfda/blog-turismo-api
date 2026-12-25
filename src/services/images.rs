@@ -87,6 +87,79 @@ pub fn clear_live_cache() {
     }
 }
 
+/// Per-URL Wikimedia credit ("Autor (Licença)") captured during
+/// `wikimedia_search`, so `insert_images`/`add_attribution` — whose public
+/// signatures only carry URLs — can still print author/license credits.
+/// Bounded like the live cache; a miss just falls back to the generic
+/// Wikimedia Commons attribution.
+static CREDIT_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn remember_credit(url: &str, credit: &str) {
+    if credit.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = CREDIT_CACHE.write() {
+        if guard.len() >= 256 && !guard.contains_key(url) {
+            guard.clear();
+        }
+        guard.insert(url.to_string(), credit.to_string());
+    }
+}
+
+fn credit_for(url: &str) -> Option<String> {
+    CREDIT_CACHE.read().ok()?.get(url).cloned()
+}
+
+/// Placeholder/stock hosts that must never be published as destination photos.
+pub fn is_placeholder_image_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("picsum.photos")
+}
+
+/// Strips HTML tags/entities from a Wikimedia extmetadata value and removes
+/// markdown-breaking characters, returning plain text.
+fn clean_credit_text(raw: &str) -> String {
+    static TAG_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"<[^>]*>").expect("valid tag regex"));
+    let no_tags = TAG_RE.replace_all(raw, " ");
+    let decoded = no_tags
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    let plain: String = decoded
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '[' | ']' | '(' | ')' | '\n' | '\r'))
+        .collect();
+    let collapsed = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(120).collect::<String>().trim().to_string()
+}
+
+/// Builds "Autor (Licença)" from a Wikimedia `extmetadata` object, using
+/// whichever of author/license the API actually provides.
+fn credit_from_extmetadata(info: &Value) -> Option<String> {
+    let meta = info.get("extmetadata")?;
+    let field = |key: &str| {
+        meta.get(key)
+            .and_then(|v| v.get("value"))
+            .and_then(|v| v.as_str())
+            .map(clean_credit_text)
+            .filter(|s| !s.is_empty())
+    };
+    let author = field("Artist");
+    let license = field("LicenseShortName").or_else(|| field("License"));
+    match (author, license) {
+        (Some(a), Some(l)) => Some(format!("{a} ({l})")),
+        (Some(a), None) => Some(a),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    }
+}
+
 pub fn is_valid_travel_photo(
     title: &str,
     mime: &str,
@@ -221,13 +294,6 @@ pub fn extract_clean_keyword(topic: &str, tags: &[String]) -> String {
     }
 }
 
-pub fn picsum_url(keyword: &str, variant: usize) -> String {
-    format!(
-        "https://picsum.photos/seed/{}-{variant}/{WIDTH}/{HEIGHT}",
-        urlencoding::encode(keyword)
-    )
-}
-
 pub async fn wikimedia_search(
     client: &Client,
     base_url: &str,
@@ -237,7 +303,7 @@ pub async fn wikimedia_search(
 ) -> Vec<String> {
     let limit = (n * 5).max(15);
     let url = format!(
-        "{}?action=query&format=json&generator=search&gsrsearch={}&gsrnamespace=6&gsrlimit={limit}&prop=imageinfo&iiprop=url%7Cmime%7Csize&iiurlwidth={WIDTH}",
+        "{}?action=query&format=json&generator=search&gsrsearch={}&gsrnamespace=6&gsrlimit={limit}&prop=imageinfo&iiprop=url%7Cmime%7Csize%7Cextmetadata&iiurlwidth={WIDTH}",
         base_url,
         urlencoding::encode(&format!("filetype:bitmap {keyword}"))
     );
@@ -284,8 +350,13 @@ pub async fn wikimedia_search(
         return Vec::new();
     };
 
+    // Generator search ranks by relevance in each page's `index`; the pages
+    // object itself is unordered, so restore that ranking before filtering.
+    let mut ranked: Vec<&Value> = pages.values().collect();
+    ranked.sort_by_key(|page| page.get("index").and_then(|v| v.as_u64()).unwrap_or(u64::MAX));
+
     let mut out = Vec::new();
-    for page in pages.values() {
+    for page in ranked {
         let info = page
             .get("imageinfo")
             .and_then(|a| a.as_array())
@@ -297,9 +368,15 @@ pub async fn wikimedia_search(
         let width = info.get("width").and_then(|v| v.as_u64());
         let height = info.get("height").and_then(|v| v.as_u64());
 
-        if !thumb.is_empty() && is_valid_travel_photo(title, mime, thumb, width, height) {
+        if !thumb.is_empty()
+            && !is_placeholder_image_url(thumb)
+            && is_valid_travel_photo(title, mime, thumb, width, height)
+        {
             let clean = thumb.split('&').next().unwrap_or(thumb).to_string();
             if !out.contains(&clean) && (!verify_live || is_image_url_live(client, &clean).await) {
+                if let Some(credit) = credit_from_extmetadata(info) {
+                    remember_credit(&clean, &credit);
+                }
                 out.push(clean);
             }
         }
@@ -318,34 +395,32 @@ pub async fn image_urls(
     n: usize,
 ) -> Vec<String> {
     let keyword = extract_clean_keyword(topic, tags);
-    if !settings.validate_images {
-        return (1..=n).map(|i| picsum_url(&keyword, i)).collect();
-    }
+    // Only real, relevant Wikimedia photos: no placeholder/stock fallback
+    // (never picsum.photos) and no broadening to the keyword's first word,
+    // which pulled in generic photos of other places. When nothing relevant
+    // is found the post simply goes out without images.
+    // `validate_images=false` only skips the live-URL probe, not the source.
     let wiki_endpoint = "https://commons.wikimedia.org/w/api.php";
-    let mut urls = wikimedia_search(client, wiki_endpoint, &keyword, n, true).await;
-    if urls.is_empty() {
-        if let Some(first_word) = keyword.split_whitespace().next() {
-            if keyword.contains(' ') {
-                urls = wikimedia_search(client, wiki_endpoint, first_word, n, true).await;
-            }
-        }
-    }
-    if urls.is_empty() {
-        for i in 1..=n {
-            let candidate = picsum_url(&keyword, i);
-            if is_image_url_live(client, &candidate).await {
-                urls.push(candidate);
-            }
-        }
-    }
-    urls.into_iter().take(n).collect()
+    let urls = wikimedia_search(client, wiki_endpoint, &keyword, n, settings.validate_images).await;
+    urls.into_iter()
+        .filter(|u| !is_placeholder_image_url(u))
+        .take(n)
+        .collect()
 }
 
 pub fn strip_markdown_images(content: &str) -> String {
     let stripped = MD_IMG_RE.replace_all(content, "");
+    let stripped = ATTR_RE.replace_all(&stripped, "\n");
     stripped
         .lines()
-        .filter(|line| !line.trim().is_empty())
+        // Drop per-photo credit captions too, so refreshing a post's images
+        // does not accumulate stale credits for photos that were removed.
+        .filter(|line| {
+            let t = line.trim();
+            !t.is_empty()
+                && !(t.starts_with("*Foto:") && t.contains("Wikimedia Commons"))
+                && !(t.starts_with("*Fotos:") && t.contains("Wikimedia Commons"))
+        })
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -358,9 +433,17 @@ fn is_table_or_list_line(line: &str) -> bool {
 /// Inserts images at safe paragraph boundaries (~25%, 50%, 75%) outside tables, lists,
 /// headings, and fenced code blocks.
 pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, String) {
+    // Defense in depth: placeholder photos never get inserted, even if a
+    // caller hands one over; no relevant photo means no image at all.
+    let urls: Vec<String> = urls
+        .iter()
+        .filter(|u| !u.trim().is_empty() && !is_placeholder_image_url(u))
+        .cloned()
+        .collect();
     if urls.is_empty() {
         return (content.to_string(), String::new());
     }
+    let urls = &urls[..];
     let lines: Vec<&str> = content.split('\n').collect();
     let total = lines.len().max(1);
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + urls.len() * 2);
@@ -404,6 +487,9 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
         };
         out.push(String::new());
         out.push(format!("![{alt}]({})", urls[inserted]));
+        if let Some(credit) = credit_for(&urls[inserted]) {
+            out.push(format!("*Foto: {credit} — via Wikimedia Commons*"));
+        }
         inserted += 1;
     }
 
@@ -415,6 +501,9 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
         };
         out.push(String::new());
         out.push(format!("![{alt}]({})", urls[inserted]));
+        if let Some(credit) = credit_for(&urls[inserted]) {
+            out.push(format!("*Foto: {credit} — via Wikimedia Commons*"));
+        }
         inserted += 1;
     }
 
@@ -424,9 +513,83 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
 pub fn add_attribution(content: &str, urls: &[String]) -> String {
     let cleaned = ATTR_RE.replace_all(content, "\n");
     let cleaned = cleaned.trim_matches('\n');
-    if urls.iter().any(|u| u.contains("wikimedia.org")) {
+    let wiki_urls: Vec<&String> = urls
+        .iter()
+        .filter(|u| u.contains("wikimedia.org") && !is_placeholder_image_url(u))
+        .collect();
+    if wiki_urls.is_empty() {
+        return cleaned.to_string();
+    }
+    // Author/license credits captured from the Wikimedia API when available;
+    // otherwise keep the generic Commons attribution.
+    let mut credits: Vec<String> = Vec::new();
+    for url in &wiki_urls {
+        if let Some(credit) = credit_for(url) {
+            if !credits.contains(&credit) {
+                credits.push(credit);
+            }
+        }
+    }
+    if credits.is_empty() {
         format!("{cleaned}\n\n{ATTRIBUTION}")
     } else {
-        cleaned.to_string()
+        format!(
+            "{cleaned}\n\n*Fotos: {} — via [Wikimedia Commons](https://commons.wikimedia.org)*",
+            credits.join("; ")
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn credit_parses_author_and_license_and_strips_html() {
+        let info = json!({
+            "extmetadata": {
+                "Artist": {"value": "<a href=\"//commons.wikimedia.org/wiki/User:Ana\">Ana Souza</a>"},
+                "LicenseShortName": {"value": "CC BY-SA 4.0"}
+            }
+        });
+        assert_eq!(
+            credit_from_extmetadata(&info).as_deref(),
+            Some("Ana Souza (CC BY-SA 4.0)")
+        );
+        let only_license = json!({
+            "extmetadata": {"LicenseShortName": {"value": "CC0"}}
+        });
+        assert_eq!(credit_from_extmetadata(&only_license).as_deref(), Some("CC0"));
+        assert_eq!(credit_from_extmetadata(&json!({})), None);
+    }
+
+    #[test]
+    fn insert_images_never_inserts_picsum() {
+        let (content, cover) = insert_images(
+            "Parágrafo um.\n\nParágrafo dois.",
+            &["https://picsum.photos/seed/x/1200/600".to_string()],
+            "Paraty",
+        );
+        assert!(!content.contains("picsum.photos"));
+        assert!(cover.is_empty());
+    }
+
+    #[test]
+    fn attribution_uses_captured_credit_and_strip_removes_captions() {
+        let url = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Foto.jpg/1200px-Foto.jpg";
+        remember_credit(url, "Ana Souza (CC BY-SA 4.0)");
+        let (with_img, cover) = insert_images(
+            "Parágrafo um.\n\nParágrafo dois.\n\nParágrafo três.\n\nParágrafo quatro.",
+            &[url.to_string()],
+            "Paraty",
+        );
+        assert_eq!(cover, url);
+        assert!(with_img.contains("*Foto: Ana Souza (CC BY-SA 4.0) — via Wikimedia Commons*"));
+        let attributed = add_attribution(&with_img, &[url.to_string()]);
+        assert!(attributed.contains("*Fotos: Ana Souza (CC BY-SA 4.0) — via [Wikimedia Commons]"));
+        let stripped = strip_markdown_images(&attributed);
+        assert!(!stripped.contains("Wikimedia Commons"));
+        assert!(!stripped.contains("Foto:"));
     }
 }

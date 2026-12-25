@@ -17,10 +17,16 @@ use crate::{
             get_reflexion_rules, is_fallback_content, record_reflexion_feedback, TravelPostRequest,
         },
         cannibalization::find_cannibalizing_post,
-        destinations::{mark_topic_generated, pick_next_topic, seed_topic_queue},
+        destinations::{
+            mark_topic_generated, pick_next_topic, record_topic_failure, seed_topic_queue,
+        },
         images::{add_attribution, image_urls, insert_images},
         memory,
         trends::{daily_candidates, SEED_TOPICS},
+        validator::{
+            autofix_and_validate_post, autofix_content, classify_category_name, is_publishable,
+            publish_blocking_issues, truncate_title, validate_candidate,
+        },
     },
     state::AppState,
     timeutil::{format_iso, utcnow},
@@ -54,7 +60,7 @@ pub async fn generate_and_persist_post(
     let topic = opts.topic;
     let category_name = opts.category_name;
     let scheduled_at = opts.scheduled_at;
-    let category = match category_name {
+    let mut category = match category_name {
         Some(name) => Some(crud::get_or_create_category(&state.db, name, None).await?),
         None => None,
     };
@@ -94,24 +100,77 @@ pub async fn generate_and_persist_post(
         record_reflexion_feedback(&state.db, &review.issues).await;
     }
 
-    // Never auto-schedule generic fallback content
-    let (final_status, final_scheduled) = if is_fallback_content(&data.content) {
-        (PostStatus::Draft, None)
-    } else if scheduled_at.is_some() {
-        (PostStatus::Scheduled, scheduled_at)
-    } else {
-        (PostStatus::Draft, None)
+    // Title column is VARCHAR(200): truncate by chars before persisting.
+    let title = {
+        let t = truncate_title(&data.title);
+        if t.is_empty() {
+            truncate_title(topic)
+        } else {
+            t
+        }
     };
+
+    // Auto-classify when the caller gave no category (validator flags
+    // missing_category and the self-audit would have to fix it later).
+    if category.is_none() {
+        let cat_name = classify_category_name(&title, &data.tags);
+        category = Some(crud::get_or_create_category(&state.db, cat_name, None).await?);
+    }
 
     let urls = image_urls(&state.http, &state.settings, topic, &data.tags, 3).await;
-    let (with_imgs, cover) = insert_images(&data.content, &urls, &data.title);
-    let final_content = add_attribution(&with_imgs, &urls);
+    let (with_imgs, cover) = insert_images(&data.content, &urls, &title);
+    let with_attribution = add_attribution(&with_imgs, &urls);
+    // Deterministic autofix (H1, tables, blocked affiliates, alt, credit)
+    // before validation/persistence, same fixer the self-audit uses.
+    let (final_content, fix_actions) = autofix_content(&with_attribution, &title);
+    if !fix_actions.is_empty() {
+        tracing::info!(topic = topic, actions = ?fix_actions, "Autofix aplicado antes de persistir");
+    }
 
-    let meta_title = if data.meta_title.is_empty() {
-        data.title.clone()
+    let travel_meta = opts.travel_meta_override.unwrap_or_default();
+    let mut structured_meta = data.structured_meta.clone();
+    // Only HTTPS official sources are publishable metadata.
+    structured_meta
+        .official_sources
+        .retain(|src| src.trim().starts_with("https://"));
+
+    // Validate before scheduling/publishing: blocking issues (fallback,
+    // broken markdown/table, blocked affiliate, bad/missing cover, ...)
+    // downgrade the post to draft for manual review instead of going live.
+    let cover_ref = if cover.is_empty() { None } else { Some(cover.as_str()) };
+    let validation = validate_candidate(
+        &title,
+        &final_content,
+        cover_ref,
+        category.as_ref().map(|c| c.id),
+        &structured_meta,
+        &travel_meta,
+    )
+    .await;
+    let publishable = is_publishable(&validation);
+    if !publishable {
+        tracing::warn!(
+            topic = topic,
+            issues = ?publish_blocking_issues(&validation),
+            "Post gerado com problemas bloqueantes; salvo como rascunho"
+        );
+    }
+
+    // Never auto-schedule generic fallback or invalid content
+    let (final_status, final_scheduled) =
+        if is_fallback_content(&final_content) || !publishable {
+            (PostStatus::Draft, None)
+        } else if scheduled_at.is_some() {
+            (PostStatus::Scheduled, scheduled_at)
+        } else {
+            (PostStatus::Draft, None)
+        };
+
+    let meta_title = truncate_title(if data.meta_title.is_empty() {
+        &title
     } else {
-        data.meta_title.clone()
-    };
+        &data.meta_title
+    });
     let meta_description = if data.meta_description.is_empty() {
         data.summary.chars().take(155).collect()
     } else {
@@ -121,17 +180,17 @@ pub async fn generate_and_persist_post(
     let created = crud::create_post(
         &state.db,
         &PostCreate {
-            title: data.title.clone(),
+            title: title.clone(),
             summary: data.summary.clone(),
             content: final_content,
-            cover_image: None,
+            cover_image: cover_ref.map(str::to_string),
             status: final_status,
             scheduled_at: final_scheduled,
             keywords: data.keywords.clone(),
             tags: data.tags.clone(),
             kit_recommendations: data.kit_recommendations.clone(),
-            travel_meta: opts.travel_meta_override.unwrap_or_default(),
-            structured_meta: data.structured_meta.clone(),
+            travel_meta,
+            structured_meta,
             meta_title,
             meta_description,
             category_id: category.as_ref().map(|c| c.id),
@@ -338,13 +397,42 @@ pub async fn generate_hourly(
     )
     .await
     {
-        Ok(post) => {
+        Ok(mut post) => {
             if is_fallback_content(&post.content) {
                 // Clean up dead fallback draft so it doesn't accumulate and trip /health/blog.
                 let _ = crud::delete_post(&state.db, post.id).await;
-                let msg = "IA caiu no conteúdo genérico (fallback); tema mantido na fila.";
-                register_generation(&state, false, msg).await;
+                // Count the attempt; after MAX_TOPIC_ATTEMPTS the topic is
+                // retired as 'failed' instead of blocking the queue forever.
+                let outcome = record_topic_failure(&state.db, item.id).await?;
+                let msg = match outcome {
+                    Some((attempts, true)) => format!(
+                        "IA caiu no conteúdo genérico (fallback); tema aposentado após {attempts} tentativas."
+                    ),
+                    Some((attempts, false)) => format!(
+                        "IA caiu no conteúdo genérico (fallback); tema mantido na fila (tentativa {attempts})."
+                    ),
+                    None => "IA caiu no conteúdo genérico (fallback).".to_string(),
+                };
+                register_generation(&state, false, &msg).await;
                 return Err(AppError::bad_gateway(msg));
+            }
+            // Autofix + validate before publishing: blocking issues keep the
+            // post as draft (topic still consumed, post awaits review).
+            let (_actions, validation) = autofix_and_validate_post(&state.db, &mut post).await?;
+            if query.publish && !is_publishable(&validation) {
+                let issues = publish_blocking_issues(&validation);
+                mark_topic_generated(&state.db, item.id, post.id).await?;
+                register_generation(
+                    &state,
+                    false,
+                    &format!(
+                        "post salvo como rascunho (validação): {} — {}",
+                        post.slug,
+                        issues.join("; ")
+                    ),
+                )
+                .await;
+                return Ok(Json(post));
             }
             let final_post = if query.publish {
                 crud::publish_post(&state.db, post.id)
@@ -354,12 +442,36 @@ pub async fn generate_hourly(
                 post
             };
             mark_topic_generated(&state.db, item.id, final_post.id).await?;
-            register_generation(&state, true, &format!("post publicado: {}", final_post.slug)).await;
+            register_generation(
+                &state,
+                true,
+                &format!(
+                    "{}: {}",
+                    if query.publish { "post publicado" } else { "post gerado (rascunho)" },
+                    final_post.slug
+                ),
+            )
+            .await;
             Ok(Json(final_post))
         }
         Err(err) => {
-            // Transient failure keeps topic pending for next cron window.
-            register_generation(&state, false, &format!("{}: {}", item.topic, err)).await;
+            // Transient failure returns the claimed topic to 'pending' for
+            // the next cron window, counting the attempt; after
+            // MAX_TOPIC_ATTEMPTS it is retired as 'failed'.
+            let outcome = record_topic_failure(&state.db, item.id).await.ok().flatten();
+            let suffix = match outcome {
+                Some((attempts, true)) => {
+                    format!(" (tema aposentado após {attempts} tentativas)")
+                }
+                Some((attempts, false)) => format!(" (tentativa {attempts})"),
+                None => String::new(),
+            };
+            register_generation(
+                &state,
+                false,
+                &format!("{}: {}{}", item.topic, err, suffix),
+            )
+            .await;
             Err(AppError::bad_gateway("Falha ao gerar artigo horário."))
         }
     }

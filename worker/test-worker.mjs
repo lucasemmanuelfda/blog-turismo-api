@@ -817,6 +817,25 @@ async function run() {
   check("audit API 404 continua 404", nfAuditRes.status === 404);
   globalThis.fetch = origFetchAudit;
 
+  // ===== Item 10: /post/sem-titulo/ = 410 Gone e fora do sitemap =====
+  fetchedApiUrls.length = 0;
+  const goneRes = await worker.fetch(new Request(SITE + "/post/sem-titulo/"), {}, {});
+  check("sem-titulo 410 Gone", goneRes.status === 410);
+  check("sem-titulo noindex", goneRes.headers.get("X-Robots-Tag") === "noindex, follow");
+  const goneNoSlashRes = await worker.fetch(new Request(SITE + "/post/sem-titulo"), {}, {});
+  check("sem-titulo sem barra final 410", goneNoSlashRes.status === 410);
+  check("sem-titulo nao consulta a API", !fetchedApiUrls.some((u) => u.includes("/posts/sem-titulo")));
+
+  // Mesmo se a API ainda listar o post publicado, o sitemap não pode incluí-lo.
+  posts.push({ ...fakePost(), id: 999, slug: "sem-titulo", title: "Sem título" });
+  try {
+    const smGone = await (await worker.fetch(new Request(SITE + "/sitemap.xml"), {}, {})).text();
+    check("sitemap sem sem-titulo", !smGone.includes("/post/sem-titulo/"));
+    check("sitemap mantem posts validos apos filtro", smGone.includes("/post/roteiro-de-3-dias-em-gramado/"));
+  } finally {
+    posts.pop();
+  }
+
   process.exit(failures ? 1 : 0);
 }
 

@@ -34,15 +34,11 @@ pub fn is_admin(headers: &HeaderMap, settings: &Settings) -> bool {
     }
 }
 
-/// Fail-closed in production when `ADMIN_KEY` is empty; open only in non-production without key.
+/// Fail-closed always: without `ADMIN_KEY` no write route is ever open,
+/// regardless of `ENVIRONMENT` (a missing/typo'd env var must not open writes).
 pub fn require_admin(headers: &HeaderMap, settings: &Settings) -> Result<(), AppError> {
     if settings.admin_key.is_empty() {
-        if settings.environment.eq_ignore_ascii_case("production") {
-            return Err(AppError::unauthorized(
-                "ADMIN_KEY não configurada em produção",
-            ));
-        }
-        return Ok(());
+        return Err(AppError::unauthorized("ADMIN_KEY não configurada"));
     }
     if is_admin(headers, settings) {
         return Ok(());
