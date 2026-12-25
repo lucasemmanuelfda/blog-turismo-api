@@ -443,7 +443,7 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
     if urls.is_empty() {
         return (content.to_string(), String::new());
     }
-    let urls = &urls[..];
+    let urls: &[String] = &urls;
     let lines: Vec<&str> = content.split('\n').collect();
     let total = lines.len().max(1);
     let mut out: Vec<String> = Vec::with_capacity(lines.len() + urls.len() * 2);
@@ -524,10 +524,8 @@ pub fn add_attribution(content: &str, urls: &[String]) -> String {
     // otherwise keep the generic Commons attribution.
     let mut credits: Vec<String> = Vec::new();
     for url in &wiki_urls {
-        if let Some(credit) = credit_for(url) {
-            if !credits.contains(&credit) {
-                credits.push(credit);
-            }
+        if let Some(credit) = credit_for(url).filter(|c| !credits.contains(c)) {
+            credits.push(credit);
         }
     }
     if credits.is_empty() {

@@ -469,7 +469,7 @@ pub async fn generate_hourly(
             register_generation(
                 &state,
                 false,
-                &format!("{}: {}{}", item.topic, err, suffix),
+                &format!("{}: {err}{suffix}", item.topic),
             )
             .await;
             Err(AppError::bad_gateway("Falha ao gerar artigo horário."))

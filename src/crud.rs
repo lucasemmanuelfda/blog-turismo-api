@@ -264,7 +264,6 @@ fn post_words(title: &str, keywords_raw: &str, tags_raw: &str, structured_raw: &
 /// `norm_tag`: case/accent-insensitive, `-`/`_`/space equivalent, and only
 /// a whole tag element matches (tag "sul" does not match the tag
 /// "mato grosso do sul").
-
 fn escape_like(term: &str) -> String {
     let mut out = String::with_capacity(term.len());
     for ch in term.chars() {
