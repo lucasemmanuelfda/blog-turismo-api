@@ -27,6 +27,8 @@ pub struct ListPostsQuery {
     pub q: Option<String>,
     #[serde(default)]
     pub compact: bool,
+    #[serde(default)]
+    pub minimal: bool,
     #[serde(default = "default_limit")]
     pub limit: i64,
     #[serde(default)]
@@ -77,6 +79,7 @@ pub async fn list_posts(
             tag: query.tag.as_deref(),
             q: query.q.as_deref(),
             compact: query.compact,
+            minimal: query.minimal,
             limit: query.limit,
             offset: query.offset,
         },

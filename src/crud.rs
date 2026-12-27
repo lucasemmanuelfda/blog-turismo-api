@@ -42,6 +42,25 @@ const POST_SELECT_COMPACT: &str = r#"
     rp.summary AS rel_summary, rp.cover_image AS rel_cover_image
 "#;
 
+// Sitemap: so slug/tags/datas/categoria. O compact ainda traz ~600KB p/ 200
+// posts (kit, structured_meta, related...), pesado demais p/ o Worker montar
+// o sitemap a frio (503 apos o bump de CACHE_VERSION v14 orfanar o KV antigo).
+const POST_SELECT_MINIMAL: &str = r#"
+    p.id, '' AS title, p.slug, '' AS summary, '' AS content,
+    CAST(NULL AS TEXT) AS cover_image, CAST(NULL AS TEXT) AS image_prompt,
+    p.status, p.scheduled_at, p.published_at, '' AS keywords, p.tags,
+    '' AS kit_recommendations, '' AS travel_meta, '' AS structured_meta,
+    '' AS meta_title, '' AS meta_description, p.is_ai_generated,
+    p.created_at, p.updated_at, p.category_id,
+    CAST(NULL AS INTEGER) AS related_post_id,
+    c.id AS cat_id, c.name AS cat_name, c.slug AS cat_slug,
+    CAST(NULL AS TEXT) AS cat_description,
+    CAST(NULL AS TIMESTAMP) AS cat_created_at,
+    CAST(NULL AS INTEGER) AS rel_id, CAST(NULL AS TEXT) AS rel_title,
+    CAST(NULL AS TEXT) AS rel_slug, CAST(NULL AS TEXT) AS rel_summary,
+    CAST(NULL AS TEXT) AS rel_cover_image
+"#;
+
 const POST_FROM_JOINS: &str = r#"
     FROM posts p
     LEFT JOIN categories c ON c.id = p.category_id
@@ -755,6 +774,7 @@ pub struct ListPostsFilter<'a> {
     pub tag: Option<&'a str>,
     pub q: Option<&'a str>,
     pub compact: bool,
+    pub minimal: bool,
     pub limit: i64,
     pub offset: i64,
 }
@@ -782,7 +802,9 @@ pub async fn list_posts(
     };
     let limit = filter.limit.max(0);
     let offset = filter.offset.max(0);
-    let select_cols = if filter.compact {
+    let select_cols = if filter.minimal {
+        POST_SELECT_MINIMAL
+    } else if filter.compact {
         POST_SELECT_COMPACT
     } else {
         POST_SELECT_FULL
