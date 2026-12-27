@@ -1108,7 +1108,9 @@ async function fetchAllPosts() {
   const all = [];
   let offset = 0;
   while (true) {
-    const batch = await fetchPosts(200, offset, { compact: "true" });
+    // minimal: so slug/tags/datas/categoria (~40KB vs ~600KB do compact).
+    // Com compact, montar o sitemap a frio estourava e voltava 503.
+    const batch = await fetchPosts(200, offset, { minimal: "true" });
     all.push(...batch);
     if (batch.length < 200) break;
     offset += batch.length;
@@ -1906,7 +1908,12 @@ Sitemap: ${origin}/sitemap.xml
     if (path === "/sitemap.xml") {
       let posts, categories;
       try {
-        [posts, categories] = await Promise.all([fetchAllPosts(), fetchCategories()]);
+        // Categorias sao complemento: se essa chamada falhar, o sitemap
+        // sai so com posts/tags em vez de 503 inteiro.
+        [posts, categories] = await Promise.all([
+          fetchAllPosts(),
+          fetchCategories().catch((e) => { console.error("sitemap categories falhou:", e); return []; }),
+        ]);
       } catch (e) {
         console.error("sitemap API falhou:", e);
         return unavailable();
