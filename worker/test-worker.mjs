@@ -622,7 +622,7 @@ async function run() {
   check("fase4 iata ORD e MDW liberados", VALID_IATA_CODES.has("ORD") && VALID_IATA_CODES.has("MDW"));
 
   const listUrls = fetchedApiUrls.filter((u) => u.includes("/posts?"));
-  check("fase4 home/sitemap/rss/llms usam compact=true", listUrls.length >= 4 && listUrls.every((u) => u.includes("compact=true")));
+  check("fase4 home/rss/llms compact=true e sitemap minimal=true", listUrls.length >= 4 && listUrls.every((u) => u.includes("compact=true") || u.includes("minimal=true")) && listUrls.some((u) => u.includes("minimal=true")));
 
   fetchedApiUrls.length = 0;
   await worker.fetch(new Request(SITE + "/tag/gramado/"), {}, {});
