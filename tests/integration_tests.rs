@@ -35,8 +35,8 @@ use blog_turismo_api::{
         slug::{slugify, unique_slug},
         trends::{dedupe, get_seasonal_topics, parse_trends_rss, purge_old_entries},
         validator::{
-            autofix_content, classify_category_name, missing_structured_fields, validate_post,
-            validate_travel_meta_deterministic, BLOCKED_AFFILIATE_DOMAINS,
+            autofix_content, classify_category_name, is_publishable, missing_structured_fields,
+            validate_post, validate_travel_meta_deterministic, BLOCKED_AFFILIATE_DOMAINS,
         },
     },
     state::AppState,
@@ -436,6 +436,18 @@ Texto gerado automaticamente.\n";
         assert!(r.issues.contains_key("blocked_affiliate"), "domain not blocked: {domain}");
     }
 
+    // Missing cover is advisory only: no real photo (or Wikimedia down)
+    // publishes without a cover instead of dying as a draft. A bad cover
+    // (picsum above) still blocks via image_issues.
+    let mut no_cover = fake_post.clone();
+    no_cover.cover_image = None;
+    no_cover.content = "## O que fazer\n\nTexto limpo sobre Ubatuba.".into();
+    no_cover.category_id = Some(1);
+    let r = validate_post(&no_cover, false, None).await;
+    assert!(r.issues.contains_key("missing_cover"), "{:?}", r.issues);
+    assert!(is_publishable(&r), "missing cover must not block: {:?}", r.issues);
+    assert!(!is_publishable(&res), "picsum cover must still block");
+
     // Allowed affiliate NOT flagged
     let mut allowed_post = fake_post.clone();
     allowed_post.content = "Oferta em [parceiro](https://www.klook.com/tour).".into();
@@ -580,10 +592,36 @@ async fn ai_cascade_fallback_think_strip_and_hourly_preserves_queue_on_fallback(
                 )
             }),
         )
-        .route("/empty", get(|| async { (StatusCode::NOT_FOUND, "") }));
+        .route("/empty", get(|| async { (StatusCode::NOT_FOUND, "") }))
+        // Deterministic Wikimedia stand-in: the real Commons search is a
+        // live external dependency (it answers "search too busy" under
+        // load), which made this test flaky — no photo, no cover, post
+        // held as draft. The mock returns one valid travel photo.
+        .route(
+            "/wikimedia",
+            get(|| async {
+                Json(json!({
+                    "query": {"pages": {"1": {
+                        "index": 1,
+                        "title": "File:Lisboa vista do mirante.jpg",
+                        "imageinfo": [{
+                            "thumburl": "https://upload.wikimedia.org/wikipedia/commons/thumb/lisboa-vista.jpg/1200px-lisboa-vista.jpg",
+                            "mime": "image/jpeg",
+                            "width": 2400,
+                            "height": 1600,
+                            "extmetadata": {
+                                "Artist": {"value": "Autor Teste"},
+                                "LicenseShortName": {"value": "CC BY-SA 4.0"}
+                            }
+                        }]
+                    }}}
+                }))
+            }),
+        );
 
     let base = spawn_mock_server(mock_router).await;
     let mut settings = default_settings();
+    settings.wikimedia_api_url = format!("{base}/wikimedia");
     settings.ai_base_url = format!("{base}/primary");
     settings.ai_api_key = "k".into();
     settings.ai_model = "m".into();
