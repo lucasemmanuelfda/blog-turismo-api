@@ -420,7 +420,11 @@ pub async fn validate_post(
 
     // Cover and body images
     if cover_image.is_empty() || !cover_image.starts_with("http") {
-        push_issue("image_issues", "cover_image ausente ou não HTTP".to_string());
+        // Advisory, not publish-blocking: no real photo found (or Wikimedia
+        // down) means the post goes out without a cover, per images.rs —
+        // it must not silently become a draft and kill the daily post.
+        // A BAD cover (picsum/prohibited term, below) still blocks.
+        push_issue("missing_cover", "cover_image ausente ou não HTTP".to_string());
     } else if cover_image.contains("picsum.photos") {
         push_issue("image_issues", "cover_image genérica (picsum.photos)".to_string());
     } else {
@@ -770,9 +774,11 @@ pub fn truncate_title(title: &str) -> String {
 /// Issue keys that must keep a generated post as draft instead of publishing.
 /// Deliberately NOT blocking: `missing_structured_todos` (the AI prompt never
 /// asks for budget_estimate, so blocking on it would stop all publishing),
-/// `deterministic_meta` (mostly non-HTTPS research sources) and
-/// `missing_category` (auto-classified before creation). Those stay visible
-/// in the self-audit report as advisory issues.
+/// `deterministic_meta` (mostly non-HTTPS research sources),
+/// `missing_category` (auto-classified before creation) and `missing_cover`
+/// (no real photo found / Wikimedia unavailable: post publishes without a
+/// cover instead of dying as a draft; a bad cover still blocks via
+/// `image_issues`). Those stay visible in the self-audit as advisory.
 pub const PUBLISH_BLOCKING_ISSUES: &[&str] = &[
     "multiple_h1",
     "raw_markdown",

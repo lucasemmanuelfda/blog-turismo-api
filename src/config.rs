@@ -44,6 +44,7 @@ pub struct Settings {
     pub trends_country: String,
     pub news_api_key: String,
     pub validate_images: bool,
+    pub wikimedia_api_url: String,
     pub site_url: String,
 }
 
@@ -88,6 +89,7 @@ impl Default for Settings {
             trends_country: "BR".to_string(),
             news_api_key: String::new(),
             validate_images: true,
+            wikimedia_api_url: "https://commons.wikimedia.org/w/api.php".to_string(),
             site_url: DEFAULT_SITE_URL.to_string(),
         }
     }
@@ -170,6 +172,9 @@ impl Settings {
         s.news_api_key = env_or_empty("NEWS_API_KEY");
         if let Some(v) = non_empty_env("VALIDATE_IMAGES") {
             s.validate_images = parse_bool(&v, true);
+        }
+        if let Some(v) = non_empty_env("WIKIMEDIA_API_URL") {
+            s.wikimedia_api_url = v;
         }
         if let Some(v) = non_empty_env("SITE_URL") {
             s.site_url = v;

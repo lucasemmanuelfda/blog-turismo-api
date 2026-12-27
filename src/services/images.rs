@@ -319,6 +319,15 @@ pub async fn wikimedia_search(
         match resp {
             Ok(r) if r.status().is_success() => {
                 if let Ok(json) = r.json::<Value>().await {
+                    // The API answers HTTP 200 with an error payload when
+                    // search is overloaded ("cirrussearch-too-busy-error");
+                    // that is transient, so retry instead of giving up
+                    // with zero photos.
+                    if json.get("error").is_some() && attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1)))
+                            .await;
+                        continue;
+                    }
                     payload = Some(json);
                     break;
                 }
@@ -400,8 +409,14 @@ pub async fn image_urls(
     // which pulled in generic photos of other places. When nothing relevant
     // is found the post simply goes out without images.
     // `validate_images=false` only skips the live-URL probe, not the source.
-    let wiki_endpoint = "https://commons.wikimedia.org/w/api.php";
-    let urls = wikimedia_search(client, wiki_endpoint, &keyword, n, settings.validate_images).await;
+    let urls = wikimedia_search(
+        client,
+        &settings.wikimedia_api_url,
+        &keyword,
+        n,
+        settings.validate_images,
+    )
+    .await;
     urls.into_iter()
         .filter(|u| !is_placeholder_image_url(u))
         .take(n)
