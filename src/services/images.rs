@@ -6,7 +6,11 @@ use regex::Regex;
 use reqwest::Client;
 use serde_json::Value;
 
+use sha2::{Digest, Sha256};
+
 use crate::config::Settings;
+use crate::crud;
+use crate::db::DbPool;
 
 pub const WIDTH: u32 = 1200;
 pub const HEIGHT: u32 = 600;
@@ -87,11 +91,11 @@ pub fn clear_live_cache() {
     }
 }
 
-/// Per-URL Wikimedia credit ("Autor (Licença)") captured during
-/// `wikimedia_search`, so `insert_images`/`add_attribution` — whose public
+/// Per-URL photo credit ("Autor (Licença) — via Fonte") captured during
+/// the image searches, so `insert_images`/`add_attribution` — whose public
 /// signatures only carry URLs — can still print author/license credits.
 /// Bounded like the live cache; a miss just falls back to the generic
-/// Wikimedia Commons attribution.
+/// generic attribution.
 static CREDIT_CACHE: LazyLock<RwLock<HashMap<String, String>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
@@ -312,13 +316,22 @@ pub async fn wikimedia_search(
     for attempt in 0..3 {
         let resp = client
             .get(&url)
-            .timeout(Duration::from_secs(20))
+            .timeout(Duration::from_secs(10))
             .header("User-Agent", USER_AGENT)
             .send()
             .await;
         match resp {
             Ok(r) if r.status().is_success() => {
                 if let Ok(json) = r.json::<Value>().await {
+                    // The API answers HTTP 200 with an error payload when
+                    // search is overloaded ("cirrussearch-too-busy-error");
+                    // that is transient, so retry instead of giving up
+                    // with zero photos.
+                    if json.get("error").is_some() && attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1)))
+                            .await;
+                        continue;
+                    }
                     payload = Some(json);
                     break;
                 }
@@ -375,7 +388,7 @@ pub async fn wikimedia_search(
             let clean = thumb.split('&').next().unwrap_or(thumb).to_string();
             if !out.contains(&clean) && (!verify_live || is_image_url_live(client, &clean).await) {
                 if let Some(credit) = credit_from_extmetadata(info) {
-                    remember_credit(&clean, &credit);
+                    remember_credit(&clean, &format!("{credit} — via Wikimedia Commons"));
                 }
                 out.push(clean);
             }
@@ -387,23 +400,552 @@ pub async fn wikimedia_search(
     out
 }
 
+/// Licenses allowed on this monetized blog: commercial use + cropping.
+/// NC (non-commercial) and ND (no derivatives) are always rejected.
+const OPENVERSE_ALLOWED_LICENSES: &[&str] = &["cc0", "pdm", "by", "by-sa"];
+
+fn license_display(license: &str, version: Option<&str>) -> String {
+    let base = match license.to_ascii_lowercase().as_str() {
+        "cc0" => "CC0".to_string(),
+        "pdm" => "Public Domain".to_string(),
+        other => format!("CC {}", other.to_uppercase()),
+    };
+    match version.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) if base.starts_with("CC ") => format!("{base} {v}"),
+        _ => base,
+    }
+}
+
+/// Anti-irrelevance filter shared by the fallback sources: same BAD_TERMS
+/// as Wikimedia, landscape and big enough for a cover when size is known.
+fn is_valid_fallback_photo(title: &str, width: Option<u64>, height: Option<u64>) -> bool {
+    let title_lower = title.to_lowercase();
+    if BAD_TERMS.iter().any(|term| title_lower.contains(term)) {
+        return false;
+    }
+    if let (Some(w), Some(h)) = (width, height) {
+        if w < 800 || h == 0 || (w as f64 / h as f64) < 1.15 {
+            return false;
+        }
+    }
+    true
+}
+
+async fn get_json_retry(
+    client: &Client,
+    url: &str,
+    source: &str,
+    attempts: u64,
+) -> Option<Value> {
+    for attempt in 0..attempts {
+        let resp = client
+            .get(url)
+            .timeout(Duration::from_secs(8))
+            .header("User-Agent", USER_AGENT)
+            .send()
+            .await;
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                if let Ok(json) = r.json::<Value>().await {
+                    // Error payloads with HTTP 200 (e.g. Openverse
+                    // throttling detail) are transient, not "no photos".
+                    if (json.get("error").is_some() || json.get("detail").is_some())
+                        && attempt + 1 < attempts
+                    {
+                        tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+                        continue;
+                    }
+                    return Some(json);
+                }
+            }
+            Ok(r) if matches!(r.status().as_u16(), 429 | 500 | 502 | 503 | 504)
+                && attempt + 1 < attempts =>
+            {
+                tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+            }
+            Ok(r) => {
+                tracing::warn!(status = %r.status(), source, "fonte de imagens indisponível");
+                return None;
+            }
+            Err(e) if attempt + 1 < attempts => {
+                tracing::debug!(error = %e, attempt, source, "fonte de imagens retry");
+                tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, source, "fonte de imagens indisponível");
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Openverse (WordPress): aggregates Creative Commons / public-domain
+/// photos. Anonymous use is rate-limited, which is fine for a fallback.
+/// Only commercial, croppable licenses pass — checked again client-side
+/// even though the API filter already asks for them.
+pub async fn openverse_search(
+    client: &Client,
+    base_url: &str,
+    keyword: &str,
+    n: usize,
+    verify_live: bool,
+) -> Vec<String> {
+    let sep = if base_url.contains('?') { "&" } else { "?" };
+    let url = format!(
+        "{base_url}{sep}q={}&license_type=commercial&license={}&page_size={}&aspect_ratio=wide",
+        urlencoding::encode(keyword),
+        OPENVERSE_ALLOWED_LICENSES.join(","),
+        (n * 5).clamp(5, 20),
+    );
+    let Some(payload) = get_json_retry(client, &url, "openverse", 2).await else {
+        return Vec::new();
+    };
+    let Some(results) = payload.get("results").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in results {
+        let license = item
+            .get("license")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !OPENVERSE_ALLOWED_LICENSES.contains(&license.as_str()) {
+            continue; // nc/nd/unknown: never on a monetized blog
+        }
+        let filetype = item
+            .get("filetype")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !filetype.is_empty() && !matches!(filetype.as_str(), "jpg" | "jpeg") {
+            continue;
+        }
+        let img_url = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let width = item.get("width").and_then(|v| v.as_u64());
+        let height = item.get("height").and_then(|v| v.as_u64());
+        if img_url.is_empty()
+            || is_placeholder_image_url(img_url)
+            || !is_valid_fallback_photo(title, width, height)
+            || out.contains(&img_url.to_string())
+        {
+            continue;
+        }
+        if verify_live && !is_image_url_live(client, img_url).await {
+            continue;
+        }
+        let creator = item
+            .get("creator")
+            .and_then(|v| v.as_str())
+            .map(clean_credit_text)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "Autor desconhecido".to_string());
+        let version = item.get("license_version").and_then(|v| v.as_str());
+        let landing = item
+            .get("foreign_landing_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let credit = if landing.is_empty() {
+            format!("{creator} ({}) — via Openverse", license_display(&license, version))
+        } else {
+            format!(
+                "{creator} ({}) — via Openverse ({landing})",
+                license_display(&license, version)
+            )
+        };
+        remember_credit(img_url, &credit);
+        out.push(img_url.to_string());
+        if out.len() >= n {
+            break;
+        }
+    }
+    out
+}
+
+/// Pexels stock photos (commercial use allowed, credit not required but
+/// recorded anyway). Only runs when PEXELS_API_KEY is configured.
+pub async fn pexels_search(
+    client: &Client,
+    settings: &Settings,
+    keyword: &str,
+    n: usize,
+    verify_live: bool,
+) -> Vec<String> {
+    if settings.pexels_api_key.trim().is_empty() {
+        return Vec::new();
+    }
+    let sep = if settings.pexels_api_url.contains('?') { "&" } else { "?" };
+    let url = format!(
+        "{}{sep}query={}&per_page={}&orientation=landscape&size=large",
+        settings.pexels_api_url,
+        urlencoding::encode(keyword),
+        (n * 5).clamp(5, 20),
+    );
+    let resp = client
+        .get(&url)
+        .timeout(Duration::from_secs(8))
+        .header("User-Agent", USER_AGENT)
+        .header("Authorization", settings.pexels_api_key.trim())
+        .send()
+        .await;
+    let payload = match resp {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+        Ok(r) => {
+            tracing::warn!(status = %r.status(), source = "pexels", "fonte de imagens indisponível");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, source = "pexels", "fonte de imagens indisponível");
+            None
+        }
+    };
+    let Some(photos) = payload
+        .as_ref()
+        .and_then(|v| v.get("photos"))
+        .and_then(|p| p.as_array())
+    else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for photo in photos {
+        let img_url = photo
+            .get("src")
+            .and_then(|src| {
+                src.get("large2x")
+                    .or_else(|| src.get("large"))
+                    .or_else(|| src.get("original"))
+            })
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let alt = photo.get("alt").and_then(|v| v.as_str()).unwrap_or("");
+        let width = photo.get("width").and_then(|v| v.as_u64());
+        let height = photo.get("height").and_then(|v| v.as_u64());
+        if img_url.is_empty()
+            || is_placeholder_image_url(img_url)
+            || !is_valid_fallback_photo(alt, width, height)
+            || out.contains(&img_url.to_string())
+        {
+            continue;
+        }
+        if verify_live && !is_image_url_live(client, img_url).await {
+            continue;
+        }
+        let photographer = photo
+            .get("photographer")
+            .and_then(|v| v.as_str())
+            .map(clean_credit_text)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "Autor desconhecido".to_string());
+        let page = photo.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let credit = if page.is_empty() {
+            format!("{photographer} (Pexels License) — via Pexels")
+        } else {
+            format!("{photographer} (Pexels License) — via Pexels ({page})")
+        };
+        remember_credit(img_url, &credit);
+        out.push(img_url.to_string());
+        if out.len() >= n {
+            break;
+        }
+    }
+    out
+}
+
+/// Pixabay stock photos (commercial use allowed, credit not required but
+/// recorded anyway). Only runs when PIXABAY_API_KEY is configured. The
+/// key travels in the query string per Pixabay's API, so this URL is
+/// never logged.
+pub async fn pixabay_search(
+    client: &Client,
+    settings: &Settings,
+    keyword: &str,
+    n: usize,
+    verify_live: bool,
+) -> Vec<String> {
+    if settings.pixabay_api_key.trim().is_empty() {
+        return Vec::new();
+    }
+    let sep = if settings.pixabay_api_url.contains('?') { "&" } else { "?" };
+    let url = format!(
+        "{}{sep}key={}&q={}&image_type=photo&orientation=horizontal&per_page={}&safesearch=true",
+        settings.pixabay_api_url,
+        urlencoding::encode(settings.pixabay_api_key.trim()),
+        urlencoding::encode(keyword),
+        (n * 5).clamp(3, 20),
+    );
+    let Some(payload) = get_json_retry(client, &url, "pixabay", 1).await else {
+        return Vec::new();
+    };
+    let Some(hits) = payload.get("hits").and_then(|h| h.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for hit in hits {
+        let img_url = hit
+            .get("largeImageURL")
+            .or_else(|| hit.get("webformatURL"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let tags = hit.get("tags").and_then(|v| v.as_str()).unwrap_or("");
+        let width = hit.get("imageWidth").and_then(|v| v.as_u64());
+        let height = hit.get("imageHeight").and_then(|v| v.as_u64());
+        if img_url.is_empty()
+            || is_placeholder_image_url(img_url)
+            || !is_valid_fallback_photo(tags, width, height)
+            || out.contains(&img_url.to_string())
+        {
+            continue;
+        }
+        if verify_live && !is_image_url_live(client, img_url).await {
+            continue;
+        }
+        let user = hit
+            .get("user")
+            .and_then(|v| v.as_str())
+            .map(clean_credit_text)
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "Autor desconhecido".to_string());
+        let page = hit.get("pageURL").and_then(|v| v.as_str()).unwrap_or("");
+        let credit = if page.is_empty() {
+            format!("{user} (Pixabay Content License) — via Pixabay")
+        } else {
+            format!("{user} (Pixabay Content License) — via Pixabay ({page})")
+        };
+        remember_credit(img_url, &credit);
+        out.push(img_url.to_string());
+        if out.len() >= n {
+            break;
+        }
+    }
+    out
+}
+
+/// Minimal standard-base64 decoder (no new dependency for one call site).
+pub fn decode_base64_pub(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let pad = chunk.iter().filter(|&&c| c == b'=').count();
+        if pad > 2 {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        for (i, &c) in chunk.iter().enumerate() {
+            let v = if c == b'=' { 0 } else { val(c)? };
+            acc |= v << (18 - 6 * i);
+        }
+        out.push((acc >> 16) as u8);
+        if pad < 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let acc = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(acc >> 18) as usize & 63] as char);
+        out.push(TABLE[(acc >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(acc >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[acc as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Last-resort illustrative cover generated by Cloudflare Workers AI
+/// (FLUX.1 schnell, Apache-2.0, commercial use OK; free daily quota —
+/// when it runs out the call fails and the post goes out without a
+/// cover). Only runs when CF_AI_ACCOUNT_ID + CF_AI_API_TOKEN are
+/// configured and no legal real photo was found. The JPEG is stored in
+/// app_settings and served by GET /images/ai/{id} on this API, so no
+/// extra hosting service is needed. It is always credited as an
+/// AI-generated illustration, never as a real photo of the destination.
+pub async fn ai_generated_cover(
+    client: &Client,
+    settings: &Settings,
+    pool: &DbPool,
+    keyword: &str,
+) -> Option<String> {
+    let account = settings.cf_ai_account_id.trim();
+    let token = settings.cf_ai_api_token.trim();
+    if account.is_empty() || token.is_empty() {
+        return None;
+    }
+    let url = if settings.cf_ai_image_api_url.trim().is_empty() {
+        format!(
+            "https://api.cloudflare.com/client/v4/accounts/{account}/ai/run/{}",
+            settings.cf_ai_image_model.trim()
+        )
+    } else {
+        settings.cf_ai_image_api_url.trim().to_string()
+    };
+    let prompt = format!(
+        "Ilustração de viagem genérica inspirada no tema '{keyword}': paisagem turística          bonita com luz natural, cores vivas, composição ampla. Não é réplica de nenhum          lugar famoso específico. Sem pessoas identificáveis, sem texto, sem logo,          sem marca d'água."
+    );
+    let resp = client
+        .post(&url)
+        .timeout(Duration::from_secs(60))
+        .header("User-Agent", USER_AGENT)
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({"prompt": prompt, "steps": 4}))
+        .send()
+        .await;
+    let payload = match resp {
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
+        Ok(r) => {
+            // Includes free-quota exhaustion: fall through to no cover.
+            tracing::warn!(status = %r.status(), source = "workers-ai", "geração de imagem indisponível");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, source = "workers-ai", "geração de imagem indisponível");
+            None
+        }
+    }?;
+    if payload.get("success").and_then(|v| v.as_bool()) == Some(false) {
+        tracing::warn!(source = "workers-ai", "geração de imagem recusada");
+        return None;
+    }
+    let b64 = payload
+        .get("result")
+        .and_then(|r| r.get("image"))
+        .and_then(|v| v.as_str())?;
+    let jpeg = decode_base64_pub(b64)?;
+    if jpeg.len() < 10_000 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        tracing::warn!(source = "workers-ai", "imagem gerada inválida");
+        return None;
+    }
+    let digest = Sha256::digest(&jpeg);
+    let id: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    crud::set_setting(pool, &format!("ai_image:{id}"), &encode_base64(&jpeg))
+        .await
+        .ok()?;
+    let public_url = format!(
+        "{}/images/ai/{id}.jpg",
+        settings.public_api_url.trim_end_matches('/')
+    );
+    remember_credit(
+        &public_url,
+        "Imagem ilustrativa gerada por IA (Cloudflare Workers AI, FLUX.1 schnell)",
+    );
+    tracing::info!(fonte = "workers-ai", encontradas = 1, "busca de imagens");
+    Some(public_url)
+}
+
 pub async fn image_urls(
     client: &Client,
     settings: &Settings,
+    pool: Option<&DbPool>,
     topic: &str,
     tags: &[String],
     n: usize,
 ) -> Vec<String> {
     let keyword = extract_clean_keyword(topic, tags);
-    // Only real, relevant Wikimedia photos: no placeholder/stock fallback
-    // (never picsum.photos) and no broadening to the keyword's first word,
-    // which pulled in generic photos of other places. When nothing relevant
-    // is found the post simply goes out without images.
+    // Legal fallback chain, in order, all searched by the destination
+    // keyword with the same anti-irrelevance filters:
+    //   1. Wikimedia Commons (CC/public domain)
+    //   2. Openverse (CC/public domain, commercial licenses only)
+    //   3. Pexels / Pixabay stock (only with a configured free API key)
+    // Never news portals (G1/UOL/...), Google Images or third-party
+    // Instagram: those photos are copyrighted. Never placeholder/random
+    // images (picsum) and no broadening to generic terms. If every legal
+    // source fails, the post simply goes out without images.
     // `validate_images=false` only skips the live-URL probe, not the source.
-    let wiki_endpoint = "https://commons.wikimedia.org/w/api.php";
-    let urls = wikimedia_search(client, wiki_endpoint, &keyword, n, settings.validate_images).await;
+    let mut urls = wikimedia_search(
+        client,
+        &settings.wikimedia_api_url,
+        &keyword,
+        n,
+        settings.validate_images,
+    )
+    .await;
+    tracing::info!(fonte = "wikimedia", encontradas = urls.len(), "busca de imagens");
+
+    if urls.len() < n {
+        let extra = openverse_search(
+            client,
+            &settings.openverse_api_url,
+            &keyword,
+            n - urls.len(),
+            settings.validate_images,
+        )
+        .await;
+        tracing::info!(fonte = "openverse", encontradas = extra.len(), "busca de imagens");
+        urls.extend(extra);
+    }
+    if urls.len() < n {
+        let extra = pexels_search(
+            client,
+            settings,
+            &keyword,
+            n - urls.len(),
+            settings.validate_images,
+        )
+        .await;
+        if !settings.pexels_api_key.trim().is_empty() {
+            tracing::info!(fonte = "pexels", encontradas = extra.len(), "busca de imagens");
+        }
+        urls.extend(extra);
+    }
+    if urls.len() < n {
+        let extra = pixabay_search(
+            client,
+            settings,
+            &keyword,
+            n - urls.len(),
+            settings.validate_images,
+        )
+        .await;
+        if !settings.pixabay_api_key.trim().is_empty() {
+            tracing::info!(fonte = "pixabay", encontradas = extra.len(), "busca de imagens");
+        }
+        urls.extend(extra);
+    }
+
+    if urls.is_empty() {
+        if let Some(pool) = pool {
+            if let Some(ai_url) = ai_generated_cover(client, settings, pool, &keyword).await {
+                urls.push(ai_url);
+            }
+        }
+    }
+
+    let mut seen = std::collections::HashSet::new();
     urls.into_iter()
-        .filter(|u| !is_placeholder_image_url(u))
+        .filter(|u| !is_placeholder_image_url(u) && seen.insert(u.clone()))
         .take(n)
         .collect()
 }
@@ -418,8 +960,8 @@ pub fn strip_markdown_images(content: &str) -> String {
         .filter(|line| {
             let t = line.trim();
             !t.is_empty()
-                && !(t.starts_with("*Foto:") && t.contains("Wikimedia Commons"))
-                && !(t.starts_with("*Fotos:") && t.contains("Wikimedia Commons"))
+                && !t.starts_with("*Foto:")
+                && !t.starts_with("*Fotos:")
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -428,6 +970,21 @@ pub fn strip_markdown_images(content: &str) -> String {
 fn is_table_or_list_line(line: &str) -> bool {
     let s = line.trim_start();
     s.starts_with('|') || LIST_LINE_RE.is_match(s)
+}
+
+fn alt_for(url: &str, base_alt: &str, index: usize) -> String {
+    // AI-generated covers are illustrative, never a real photo of the
+    // destination — say so in the alt text too, not only in the credit.
+    let ai = credit_for(url)
+        .map(|c| c.contains("gerada por IA"))
+        .unwrap_or(false);
+    if ai {
+        format!("Imagem ilustrativa gerada por IA inspirada em {base_alt}")
+    } else if index == 0 {
+        format!("Foto ilustrativa de {base_alt}")
+    } else {
+        format!("Foto ilustrativa de {base_alt} ({})", index + 1)
+    }
 }
 
 /// Inserts images at safe paragraph boundaries (~25%, 50%, 75%) outside tables, lists,
@@ -480,29 +1037,21 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
         if trimmed.starts_with('#') {
             continue;
         }
-        let alt = if inserted == 0 {
-            format!("Foto ilustrativa de {base_alt}")
-        } else {
-            format!("Foto ilustrativa de {base_alt} ({})", inserted + 1)
-        };
+        let alt = alt_for(&urls[inserted], base_alt, inserted);
         out.push(String::new());
         out.push(format!("![{alt}]({})", urls[inserted]));
         if let Some(credit) = credit_for(&urls[inserted]) {
-            out.push(format!("*Foto: {credit} — via Wikimedia Commons*"));
+            out.push(format!("*Foto: {credit}*"));
         }
         inserted += 1;
     }
 
     while inserted < urls.len() {
-        let alt = if inserted == 0 {
-            format!("Foto ilustrativa de {base_alt}")
-        } else {
-            format!("Foto ilustrativa de {base_alt} ({})", inserted + 1)
-        };
+        let alt = alt_for(&urls[inserted], base_alt, inserted);
         out.push(String::new());
         out.push(format!("![{alt}]({})", urls[inserted]));
         if let Some(credit) = credit_for(&urls[inserted]) {
-            out.push(format!("*Foto: {credit} — via Wikimedia Commons*"));
+            out.push(format!("*Foto: {credit}*"));
         }
         inserted += 1;
     }
@@ -513,28 +1062,33 @@ pub fn insert_images(content: &str, urls: &[String], title: &str) -> (String, St
 pub fn add_attribution(content: &str, urls: &[String]) -> String {
     let cleaned = ATTR_RE.replace_all(content, "\n");
     let cleaned = cleaned.trim_matches('\n');
-    let wiki_urls: Vec<&String> = urls
+    let usable: Vec<&String> = urls
         .iter()
-        .filter(|u| u.contains("wikimedia.org") && !is_placeholder_image_url(u))
+        .filter(|u| !is_placeholder_image_url(u))
         .collect();
-    if wiki_urls.is_empty() {
+    if usable.is_empty() {
         return cleaned.to_string();
     }
-    // Author/license credits captured from the Wikimedia API when available;
-    // otherwise keep the generic Commons attribution.
+    // Author/license/source credits captured from whichever legal source
+    // supplied each photo (Wikimedia, Openverse, Pexels, Pixabay).
     let mut credits: Vec<String> = Vec::new();
-    for url in &wiki_urls {
-        if let Some(credit) = credit_for(url).filter(|c| !credits.contains(c)) {
-            credits.push(credit);
+    let mut has_uncredited_wikimedia = false;
+    for url in &usable {
+        match credit_for(url) {
+            Some(credit) if !credits.contains(&credit) => credits.push(credit),
+            Some(_) => {}
+            None if url.contains("wikimedia.org") => has_uncredited_wikimedia = true,
+            None => {}
         }
     }
     if credits.is_empty() {
-        format!("{cleaned}\n\n{ATTRIBUTION}")
+        if has_uncredited_wikimedia {
+            format!("{cleaned}\n\n{ATTRIBUTION}")
+        } else {
+            cleaned.to_string()
+        }
     } else {
-        format!(
-            "{cleaned}\n\n*Fotos: {} — via [Wikimedia Commons](https://commons.wikimedia.org)*",
-            credits.join("; ")
-        )
+        format!("{cleaned}\n\n*Fotos: {}*", credits.join("; "))
     }
 }
 
@@ -576,7 +1130,7 @@ mod tests {
     #[test]
     fn attribution_uses_captured_credit_and_strip_removes_captions() {
         let url = "https://upload.wikimedia.org/wikipedia/commons/thumb/a/ab/Foto.jpg/1200px-Foto.jpg";
-        remember_credit(url, "Ana Souza (CC BY-SA 4.0)");
+        remember_credit(url, "Ana Souza (CC BY-SA 4.0) — via Wikimedia Commons");
         let (with_img, cover) = insert_images(
             "Parágrafo um.\n\nParágrafo dois.\n\nParágrafo três.\n\nParágrafo quatro.",
             &[url.to_string()],
@@ -585,7 +1139,7 @@ mod tests {
         assert_eq!(cover, url);
         assert!(with_img.contains("*Foto: Ana Souza (CC BY-SA 4.0) — via Wikimedia Commons*"));
         let attributed = add_attribution(&with_img, &[url.to_string()]);
-        assert!(attributed.contains("*Fotos: Ana Souza (CC BY-SA 4.0) — via [Wikimedia Commons]"));
+        assert!(attributed.contains("*Fotos: Ana Souza (CC BY-SA 4.0) — via Wikimedia Commons*"));
         let stripped = strip_markdown_images(&attributed);
         assert!(!stripped.contains("Wikimedia Commons"));
         assert!(!stripped.contains("Foto:"));

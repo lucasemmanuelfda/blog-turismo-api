@@ -1,6 +1,7 @@
 pub mod categories;
 pub mod generate;
 pub mod health;
+pub mod images;
 pub mod posts;
 
 use axum::{
@@ -45,6 +46,7 @@ pub fn build_router(state: AppState) -> Router {
             get(health::health_ready).head(health::health_ready),
         )
         .route("/health/blog", get(health::health_blog))
+        .route("/images/ai/{file}", get(images::ai_image))
         // Categories
         .route(
             "/categories",

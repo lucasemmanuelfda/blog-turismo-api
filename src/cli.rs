@@ -365,7 +365,7 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
                     posts.len(),
                     post.title
                 );
-                let urls = image_urls(&state.http, &state.settings, &topic, &post.tags, 3).await;
+                let urls = image_urls(&state.http, &state.settings, Some(&state.db), &topic, &post.tags, 3).await;
                 if !urls.is_empty() {
                     let cleaned = strip_markdown_images(&post.content);
                     let (with_imgs, _) = insert_images(&cleaned, &urls, &post.title);

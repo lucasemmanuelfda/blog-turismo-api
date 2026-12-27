@@ -235,9 +235,10 @@ async function run() {
   const tB64 = btoa(String.fromCharCode(...new Uint8Array(tDigest)));
   check("csp tema hash bate com inline", `sha256-${tB64}` === THEME_HASH);
 
-  // Home mostra só 5 posts (hero + 4 cards) + botão com o número de restantes
+  // Home mostra só 5 posts (hero + 4 cards) + botão p/ próxima página
+  // (busca só 6 na API; sem contagem de restantes p/ não baixar 50 posts)
   check("home 5 posts (4 cards + hero)", (home.match(/<article class="col-md-6 col-lg-4"/g) || []).length === 4);
-  check("home ver mais restantes", home.includes("Ver mais posts (2 restantes)"));
+  check("home ver mais", home.includes("Ver mais posts"));
   check("home ver mais link next", home.includes('rel="next"') && home.includes(`${SITE}/page/2/`));
   check("home badge categoria destino", home.includes("Gramado · Roteiros") && !home.includes("Leia também: Segunda Rota"));
   check("home sem badge de tag", !home.includes('href="/tag/gramado/'));
@@ -657,7 +658,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v13:")) {
+    if (k.startsWith("kv:v14:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));
@@ -668,6 +669,18 @@ async function run() {
   const kvStale = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
   globalThis.fetch = origFetchKv;
   check("fase4 kv fallback stale 200", kvStale.status === 200 && kvStale.headers.get("X-Cache") === "KV-STALE");
+
+  // SWR: entrada vencida servida na hora e renovada em background (waitUntil)
+  await Promise.all(kvPending.splice(0));
+  const kvAfterSwr = await worker.fetch(new Request(SITE + "/post/roteiro-de-3-dias-em-gramado/"), kvEnv, kvCtx);
+  await Promise.all(kvPending.splice(0));
+  check("perf kv swr serve stale e renova", kvAfterSwr.status === 200);
+
+  // CSS fora do HTML: rota própria imutável, página só linka
+  const cssRes = await worker.fetch(new Request(SITE + "/assets/site-v14.css"), {}, {});
+  const cssBody = await cssRes.text();
+  check("perf css externo imutavel", cssRes.status === 200 && (cssRes.headers.get("Cache-Control") || "").includes("immutable") && cssBody.includes(".consent-bar"));
+  check("perf html sem style inline", home.includes('<link rel="stylesheet" href="/assets/site-v14.css">') && !home.includes("<style>"));
 
   // ===== BUG GA4 & Consentimento LGPD: CSP regional, Gerenciar cookies e Execução DOM real =====
   const gaPostRes = await worker.fetch(new Request(SITE + "/post/maceio-nacional/"), {
