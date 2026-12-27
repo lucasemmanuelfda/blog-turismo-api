@@ -1,4 +1,4 @@
-﻿/**
+/**
  * Cloudflare Worker — Site do Blog Turismo (Server-Side Rendering)
  *
  * Serve o blog com HTML indexável por crawlers (Google, Bing) e por agentes
@@ -473,72 +473,8 @@ function mdToHtml(md, toc, postTitle = "") {
   return out.join("\n");
 }
 
-// ---------- Layout (CSS inline, sem dependência de CDN) ----------
-
-function publicNav() {
-  return `<nav class="navbar navbar-dark blognav sticky-top py-3" aria-label="Navegação principal" data-tp-skip="1">
-  <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
-    <div class="d-flex align-items-center gap-3">
-      <a class="navbar-brand fw-bold" href="/">Blog Turismo</a>
-      <span class="navbar-text small opacity-75">Destinos, roteiros e dicas de viagem.</span>
-    </div>
-    <div class="d-flex flex-wrap align-items-center gap-2">
-      <a class="nav-link small fw-semibold" href="/">Roteiros</a>
-      <a class="nav-link small fw-semibold" href="/categorias">Categorias</a>
-      <a class="nav-link small fw-semibold" href="/buscar">Buscar</a>
-      <a class="nav-link small fw-semibold" href="/sobre">Sobre</a>
-      <a class="nav-link small fw-semibold" href="/transparencia">Transparência</a>
-      <button id="tema" class="btn btn-sm btn-outline-light" type="button" aria-label="Alternar tema claro-escuro">Modo escuro</button>
-    </div>
-  </div>
-</nav>`;
-}
-
-function page(t) {
-  const ogImage = t.image || (t.post && t.post.cover_image ? thumb(cleanImageUrl(t.post.cover_image)) : "");
-  const preload = ogImage ? `<link rel="preload" as="image" fetchpriority="high" href="${esc(ogImage)}">` : "";
-  const canonical = t.canonical || (t.origin + "/");
-  const robots = t.robots || "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1";
-  const gscToken = String(t.gscToken !== undefined ? t.gscToken : GOOGLE_SITE_VERIFICATION).trim();
-  const gscMeta = gscToken
-    ? `<meta name="google-site-verification" content="${esc(gscToken)}">`
-    : "";
-  const articleMeta = (t.type === "article" && t.post)
-    ? `${t.post.published_at ? `\n<meta property="article:published_time" content="${esc(t.post.published_at)}">` : ""}${(t.post.updated_at || t.post.published_at) ? `\n<meta property="article:modified_time" content="${esc(t.post.updated_at || t.post.published_at)}">` : ""}`
-    : "";
-  const nav = publicNav();
-  return `<!doctype html>
-<html lang="pt-BR">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="theme-color" content="#0f7490">
-<meta name="robots" content="${robots}">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
-<link rel="shortcut icon" href="/favicon.svg">
-<link rel="alternate" type="application/rss+xml" title="Blog Turismo RSS" href="/feed.xml">
-${gscMeta}
-<title>${esc(t.title)}</title>
-<meta name="description" content="${esc(t.desc)}">
-<link rel="canonical" href="${esc(canonical)}">
-${(t.post || t.type === "article") ? `<link rel="preconnect" href="https://upload.wikimedia.org" crossorigin>` : ""}
-${preload}
-<meta property="og:type" content="${t.type}">
-<meta property="og:locale" content="pt_BR">
-<meta property="og:site_name" content="Blog Turismo">
-<meta property="og:title" content="${esc(t.ogTitle || t.title)}">
-<meta property="og:description" content="${esc(t.desc)}">
-<meta property="og:url" content="${esc(canonical)}">${articleMeta}
-<meta name="twitter:title" content="${esc(t.ogTitle || t.title)}">
-<meta name="twitter:description" content="${esc(t.desc)}">
-${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="675">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image" content="${esc(ogImage)}">` : `<meta name="twitter:card" content="summary_large_image">`}
-${t.jsonld ? `<script type="application/ld+json">${t.jsonld}</script>` : ""}
-<style>
-:root {
+// ---------- Layout (CSS próprio em /assets/site-v14.css, cache imutável) ----------
+const SITE_CSS = `:root {
   color-scheme: light;
   --brand-1:#0f766e;
   --brand-1-hover:#115e59;
@@ -821,8 +757,72 @@ hr { border:0; border-top:1px solid var(--bs-card-border-color); margin:2rem 0; 
   .navbar, footer, .btn, .progress, .toc, .visually-hidden-focusable, .consent-bar, .back-to-top { display:none !important; }
   body { background:#fff !important; color:#000 !important; }
   .card { box-shadow:none !important; border:none !important; }
+}`;
+
+
+function publicNav() {
+  return `<nav class="navbar navbar-dark blognav sticky-top py-3" aria-label="Navegação principal" data-tp-skip="1">
+  <div class="container d-flex flex-wrap align-items-center justify-content-between gap-2">
+    <div class="d-flex align-items-center gap-3">
+      <a class="navbar-brand fw-bold" href="/">Blog Turismo</a>
+      <span class="navbar-text small opacity-75">Destinos, roteiros e dicas de viagem.</span>
+    </div>
+    <div class="d-flex flex-wrap align-items-center gap-2">
+      <a class="nav-link small fw-semibold" href="/">Roteiros</a>
+      <a class="nav-link small fw-semibold" href="/categorias">Categorias</a>
+      <a class="nav-link small fw-semibold" href="/buscar">Buscar</a>
+      <a class="nav-link small fw-semibold" href="/sobre">Sobre</a>
+      <a class="nav-link small fw-semibold" href="/transparencia">Transparência</a>
+      <button id="tema" class="btn btn-sm btn-outline-light" type="button" aria-label="Alternar tema claro-escuro">Modo escuro</button>
+    </div>
+  </div>
+</nav>`;
 }
-</style>
+
+function page(t) {
+  const ogImage = t.image || (t.post && t.post.cover_image ? thumb(cleanImageUrl(t.post.cover_image)) : "");
+  const preload = ogImage ? `<link rel="preload" as="image" fetchpriority="high" href="${esc(ogImage)}">` : "";
+  const canonical = t.canonical || (t.origin + "/");
+  const robots = t.robots || "index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1";
+  const gscToken = String(t.gscToken !== undefined ? t.gscToken : GOOGLE_SITE_VERIFICATION).trim();
+  const gscMeta = gscToken
+    ? `<meta name="google-site-verification" content="${esc(gscToken)}">`
+    : "";
+  const articleMeta = (t.type === "article" && t.post)
+    ? `${t.post.published_at ? `\n<meta property="article:published_time" content="${esc(t.post.published_at)}">` : ""}${(t.post.updated_at || t.post.published_at) ? `\n<meta property="article:modified_time" content="${esc(t.post.updated_at || t.post.published_at)}">` : ""}`
+    : "";
+  const nav = publicNav();
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#0f7490">
+<meta name="robots" content="${robots}">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="shortcut icon" href="/favicon.svg">
+<link rel="alternate" type="application/rss+xml" title="Blog Turismo RSS" href="/feed.xml">
+${gscMeta}
+<title>${esc(t.title)}</title>
+<meta name="description" content="${esc(t.desc)}">
+<link rel="canonical" href="${esc(canonical)}">
+${(t.post || t.type === "article") ? `<link rel="preconnect" href="https://upload.wikimedia.org" crossorigin>` : ""}
+${preload}
+<meta property="og:type" content="${t.type}">
+<meta property="og:locale" content="pt_BR">
+<meta property="og:site_name" content="Blog Turismo">
+<meta property="og:title" content="${esc(t.ogTitle || t.title)}">
+<meta property="og:description" content="${esc(t.desc)}">
+<meta property="og:url" content="${esc(canonical)}">${articleMeta}
+<meta name="twitter:title" content="${esc(t.ogTitle || t.title)}">
+<meta name="twitter:description" content="${esc(t.desc)}">
+${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="675">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:image" content="${esc(ogImage)}">` : `<meta name="twitter:card" content="summary_large_image">`}
+${t.jsonld ? `<script type="application/ld+json">${t.jsonld}</script>` : ""}
+<link rel="stylesheet" href="/assets/site-v14.css">
 ${t.driveInline ? `<script>${t.driveInline}</script>` : ""}
 ${t.themeInline ? `<script>${t.themeInline}</script>` : ""}
 ${t.analyticsHead || ""}
@@ -1222,7 +1222,7 @@ async function home(request, origin, pageNum = 1, env = {}) {
   let all = [];
   let apiFailed = false;
   try {
-    all = await fetchPosts(50, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
+    all = await fetchPosts(HOME_PAGE_SIZE + 1, (p - 1) * HOME_PAGE_SIZE, { compact: "true" });
   } catch (e) {
     console.error("home API falhou:", e);
     apiFailed = true;
@@ -1238,17 +1238,15 @@ async function home(request, origin, pageNum = 1, env = {}) {
   if (p > 1 && !list.length) {
     return new Response("Página não encontrada", { status: 404, headers: secured({ "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" }) });
   }
-  // Contagem exata só quando o fetch não satura (limit 50); se saturar, mostra a
-  // página sem número, pois o total é desconhecido. ponytail: single-request pagination.
-  const exact = all.length < 50;
-  const remaining = exact ? Math.max(0, all.length - HOME_PAGE_SIZE) : null;
+  // Busca só HOME_PAGE_SIZE+1: o item extra diz se existe próxima página,
+  // sem baixar 50 posts (~150KB de JSON) para mostrar 5.
   const nextHref = `${origin}/page/${p + 1}/`;
   const nav = [];
   if (p > 1) {
     nav.push(`<a class="btn btn-outline-primary" href="${origin}/page/${p - 1}/" rel="prev">Posts anteriores</a>`);
   }
-  if ((exact && remaining > 0) || all.length === 50) {
-    nav.push(`<a class="btn btn-primary" href="${esc(nextHref)}" rel="next">Ver mais posts${exact && remaining > 0 ? ` (${remaining} restantes)` : ""}</a>`);
+  if (all.length > HOME_PAGE_SIZE) {
+    nav.push(`<a class="btn btn-primary" href="${esc(nextHref)}" rel="next">Ver mais posts</a>`);
   }
   let hero = "";
   let grid = list;
@@ -1587,6 +1585,11 @@ function shareBarHtml(post, canonical, position = "bottom") {
 
 async function postPage(request, origin, slug, env = {}) {
   if (String(slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
+  // Relacionados não dependem do post: busca em paralelo (API leva 1-3s/chamada).
+  const relatedPromise = fetchPosts(6, 0, { compact: "true" }).catch((e) => {
+    console.error("related API falhou:", e);
+    return [];
+  });
   let resData;
   try { resData = await fetchPost(slug); } catch (e) { console.error("postPage API falhou:", slug, e); return unavailable(); }
   if (!resData) {
@@ -1605,13 +1608,7 @@ async function postPage(request, origin, slug, env = {}) {
   }
   const post = resData;
   if (String(post.slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
-  let extraRelated = [];
-  try {
-    extraRelated = await fetchPosts(6, 0, { compact: "true" });
-  } catch (e) {
-    console.error("related API falhou:", e);
-    extraRelated = [];
-  }
+  const extraRelated = await relatedPromise;
   const title = post.meta_title || post.title || DEFAULT_TITLE;
   const desc = post.meta_description || post.summary || DEFAULT_DESC;
   const ogTitle = post.title;
@@ -1730,16 +1727,15 @@ ${q ? `<p class="small text-body-secondary mb-3">${results.length} resultado(s) 
 }
 
 async function categoriesPage(request, origin, catSlug = "", env = {}) {
-  let categories;
-  try { categories = await fetchCategories(); } catch (e) { console.error("categorias API falhou:", e); return unavailable(); }
-  let posts = [];
-  if (catSlug) {
-    try {
-      posts = await fetchPosts(30, 0, { compact: "true", category: catSlug });
-    } catch (e) {
-      console.error("categoria API falhou:", catSlug, e);
-      return unavailable();
-    }
+  let categories, posts = [];
+  try {
+    [categories, posts] = await Promise.all([
+      fetchCategories(),
+      catSlug ? fetchPosts(30, 0, { compact: "true", category: catSlug }) : Promise.resolve([]),
+    ]);
+  } catch (e) {
+    console.error("categorias API falhou:", e);
+    return unavailable();
   }
   const activeCat = categories.find((c) => c.slug === catSlug);
   const titleText = activeCat ? activeCat.name : "Categorias de viagem";
@@ -1851,6 +1847,16 @@ async function handleRoute(request, env, ctx, url, path, origin, method) {
       });
     }
 
+    // CSS do site: arquivo próprio com cache imutável (sai do HTML de toda página)
+    if (path === "/assets/site-v14.css") {
+      return new Response(SITE_CSS, {
+        headers: secured({
+          "Content-Type": "text/css; charset=utf-8",
+          "Cache-Control": "public, max-age=31536000, immutable",
+        }),
+      });
+    }
+
     // Favicon
     if (path === "/favicon.svg" || path === "/favicon.ico") {
       return new Response(FAVICON_SVG, {
@@ -1943,7 +1949,7 @@ ${catLinks}${links}${tagLinks}</urlset>`;
     if (path === "/feed.xml" || path === "/rss.xml") {
       let posts = [];
       try {
-        const all = await fetchPosts(50, 0, { compact: "true" });
+        const all = await fetchPosts(30, 0, { compact: "true" });
         const now = new Date();
         posts = all.filter(p => {
           const pd = parseUtcDate(p.published_at);
@@ -2056,6 +2062,9 @@ ${items}
     );
 }
 
+// Chaves KV sendo revalidadas em background neste isolate (1 put por página).
+const kvRevalidating = new Set();
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2068,7 +2077,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v13";
+    const CACHE_VERSION = "v14";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||
@@ -2099,6 +2108,14 @@ export default {
       } catch (_) {}
     }
 
+    const storeInKv = async (res200) => {
+      const bodyText = await res200.clone().text();
+      const hdrObj = Object.fromEntries(res200.headers.entries());
+      const payload = JSON.stringify({ body: bodyText, headers: hdrObj, ts: Date.now() });
+      // 1 put só, guardado 7 dias (fresco por 6h, stale depois disso)
+      await kvCache.put(kvKey, payload, { expirationTtl: 604800 });
+    };
+
     let kvEntry = null;
     if (kvCache) {
       try {
@@ -2109,6 +2126,25 @@ export default {
             const kvHeaders = new Headers(kvEntry.headers || {});
             kvHeaders.set("X-Cache", "KV-HIT");
             return new Response(kvEntry.body || "", { status: 200, headers: kvHeaders });
+          }
+          // Stale-while-revalidate: página vencida mas existente é servida já;
+          // a renovação (API lenta) roda em background e o próximo visitante
+          // pega a versão nova. Mesmo nº de puts de antes (1/página/6h).
+          if (kvEntry.body && ctx?.waitUntil && !kvRevalidating.has(kvKey)) {
+            kvRevalidating.add(kvKey);
+            ctx.waitUntil((async () => {
+              try {
+                const fresh = await handleRoute(request, env, ctx, url, path, origin, method);
+                if (fresh && fresh.status === 200) await storeInKv(fresh);
+              } catch (e) {
+                console.error("revalidação KV falhou:", path, e);
+              } finally {
+                kvRevalidating.delete(kvKey);
+              }
+            })());
+            const staleHeaders = new Headers(kvEntry.headers || {});
+            staleHeaders.set("X-Cache", "KV-STALE");
+            return new Response(kvEntry.body, { status: 200, headers: staleHeaders });
           }
         }
       } catch (_) {}
@@ -2170,14 +2206,9 @@ export default {
       }
       if (kvCache) {
         try {
-          const cloneTextPromise = res.clone().text().then(async (bodyText) => {
-            const hdrObj = Object.fromEntries(res.headers.entries());
-            const payload = JSON.stringify({ body: bodyText, headers: hdrObj, ts: Date.now() });
-            // 1 put só, guardado 7 dias (fresco por 6h, stale depois disso)
-            await kvCache.put(kvKey, payload, { expirationTtl: 604800 });
-          });
-          if (ctx?.waitUntil) ctx.waitUntil(cloneTextPromise);
-          else await cloneTextPromise;
+          const putPromise = storeInKv(res);
+          if (ctx?.waitUntil) ctx.waitUntil(putPromise);
+          else await putPromise;
         } catch (_) {}
       }
     }
