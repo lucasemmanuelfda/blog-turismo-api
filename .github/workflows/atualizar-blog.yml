@@ -97,6 +97,10 @@ jobs:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
           set -euo pipefail
+          # Falha fechada: só 200/201 com JSON mínimo válido (id/slug/title e
+          # status=published, pois publish=true) conta como geração ok.
+          # Qualquer outro HTTP (401/404/422/5xx/000) derruba o workflow e
+          # dispara o job alertar-falha — nada de "verde sem post novo".
           code=$(curl -sS --connect-timeout 10 --max-time 240 --proto-redir =https \
             -o /tmp/gen-hourly.json -w "%{http_code}" -X POST "$API_URL/generate/hourly?publish=true" \
             -H "Authorization: Bearer $ADMIN_KEY" \
@@ -104,10 +108,18 @@ jobs:
           code="${code:-000}"
           echo "Geração global -> HTTP $code"
           echo "- **Global generate:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$code" = "000" ] || [ "$code" -eq 0 ] || [ "$code" -ge 500 ]; then
+          if [ "$code" != "200" ] && [ "$code" != "201" ]; then
+            echo "::error::Geração global falhou: HTTP $code (esperado 200/201)"
             cat /tmp/gen-hourly.json || true
             exit 1
           fi
+          if ! jq -e '(.id|type)=="number" and (.slug|type)=="string" and (.slug|length)>0 and .slug!="sem-titulo" and (.title|type)=="string" and (.title|length)>0 and .status=="published"' /tmp/gen-hourly.json > /dev/null; then
+            echo "::error::Geração global retornou HTTP $code sem JSON mínimo válido (id/slug/title/status=published)"
+            cat /tmp/gen-hourly.json || true
+            exit 1
+          fi
+          slug=$(jq -r '.slug' /tmp/gen-hourly.json)
+          echo "- **Post gerado e publicado:** \`$slug\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Gerar artigos do dia (execução manual full)
         if: ${{ steps.win.outputs.task == 'full' }}
@@ -116,16 +128,30 @@ jobs:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
           set -euo pipefail
+          # Falha fechada igual à janela hourly: só 200/201 com array não-vazio
+          # de posts (id/slug/title) conta como ok. A API pode responder 200
+          # com [] quando todos os temas são pulados/falham — isso também
+          # derruba o workflow em vez de passar verde sem gerar nada.
           for n in 1 2; do
             code=$(curl -sS --connect-timeout 10 --max-time 120 --proto-redir =https \
               -o "/tmp/gen-$n.json" -w "%{http_code}" -X POST "$API_URL/generate/daily?count=1&publish=true" \
               -H "Authorization: Bearer $ADMIN_KEY" \
-              -H "Content-Type: application/json" || echo "000")
+              -H "Content-Type: application/json" || true)
+            code="${code:-000}"
             echo "Geração #$n -> HTTP $code"
-            if [ "$code" -ge 500 ] || [ "$code" = "000" ]; then
+            echo "- **Daily generate #$n:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$code" != "200" ] && [ "$code" != "201" ]; then
+              echo "::error::Geração diária #$n falhou: HTTP $code (esperado 200/201)"
               cat "/tmp/gen-$n.json" || true
               exit 1
             fi
+            if ! jq -e 'type=="array" and length>=1 and (.[0].id|type)=="number" and (.[0].slug|type)=="string" and (.[0].slug|length)>0 and .[0].slug!="sem-titulo" and (.[0].title|type)=="string" and (.[0].title|length)>0' "/tmp/gen-$n.json" > /dev/null; then
+              echo "::error::Geração diária #$n retornou HTTP $code sem JSON mínimo válido (array com id/slug/title)"
+              cat "/tmp/gen-$n.json" || true
+              exit 1
+            fi
+            slug=$(jq -r '.[0].slug' "/tmp/gen-$n.json")
+            echo "- **Post diário #$n gerado:** \`$slug\`" >> "$GITHUB_STEP_SUMMARY"
           done
 
       - name: Publicar todos os posts agendados
@@ -135,13 +161,26 @@ jobs:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
           set -euo pipefail
+          # Falha fechada: só 200/201 com {"published": <número>} conta como ok.
           code=$(curl -sS --connect-timeout 10 --max-time 30 --proto-redir =https \
             --retry 5 --retry-delay 12 --retry-all-errors \
             -o /tmp/pub.json -w "%{http_code}" -X POST "$API_URL/posts/publish-due" \
-            -H "Authorization: Bearer $ADMIN_KEY" || echo "000")
+            -H "Authorization: Bearer $ADMIN_KEY" || true)
+          code="${code:-000}"
           echo "Publicação agendada (HTTP $code): $(cat /tmp/pub.json || true)"
           echo "- **Publish-due:** HTTP $code" >> "$GITHUB_STEP_SUMMARY"
-          [ "$code" -lt 500 ] && [ "$code" != "000" ]
+          if [ "$code" != "200" ] && [ "$code" != "201" ]; then
+            echo "::error::Publicação agendada falhou: HTTP $code (esperado 200/201)"
+            cat /tmp/pub.json || true
+            exit 1
+          fi
+          if ! jq -e '(.published|type)=="number" and .published>=0' /tmp/pub.json > /dev/null; then
+            echo "::error::Publish-due retornou HTTP $code sem JSON mínimo válido ({\"published\": número})"
+            cat /tmp/pub.json || true
+            exit 1
+          fi
+          published=$(jq -r '.published' /tmp/pub.json)
+          echo "- **Posts publicados agora:** $published" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Autocorreção segura e relink (janela 06h BRT)
         if: ${{ steps.win.outputs.task == 'audit' }}
@@ -221,17 +260,72 @@ jobs:
           ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
         run: |
           set -euo pipefail
-          mkdir -p /tmp/backup
-          code_posts=$(curl -sS --connect-timeout 10 --max-time 30 --proto-redir =https \
-            -o /tmp/backup/posts-compact.json -w "%{http_code}" \
-            "$API_URL/posts?status=published&compact=true&limit=200" || echo "000")
+          # Backup completo: pagina limit=200 (máximo da API) com offset até a
+          # página vir menor que o limite. Qualquer erro HTTP ou JSON inválido
+          # derruba o workflow — backup parcial nunca sobe como se estivesse ok.
+          mkdir -p /tmp/backup /tmp/backup-pages
+          page_size=200
+          offset=0
+          page=0
+          while :; do
+            page=$((page + 1))
+            if [ "$page" -gt 100 ]; then
+              echo "::error::Backup excedeu 100 páginas (20000 posts); abortando por segurança"
+              exit 1
+            fi
+            out="/tmp/backup-pages/page-$(printf '%03d' "$page").json"
+            code=$(curl -sS --connect-timeout 10 --max-time 30 --proto-redir =https \
+              --retry 3 --retry-delay 10 --retry-all-errors \
+              -o "$out" -w "%{http_code}" \
+              "$API_URL/posts?status=published&compact=true&limit=$page_size&offset=$offset" || true)
+            code="${code:-000}"
+            echo "Backup página $page (offset=$offset) -> HTTP $code"
+            if [ "$code" != "200" ]; then
+              echo "::error::Backup falhou na página $page (offset=$offset): HTTP $code (esperado 200)"
+              cat "$out" || true
+              exit 1
+            fi
+            if ! jq -e 'type=="array"' "$out" > /dev/null; then
+              echo "::error::Backup página $page (offset=$offset) sem JSON válido (esperado array de posts)"
+              cat "$out" || true
+              exit 1
+            fi
+            count=$(jq 'length' "$out")
+            offset=$((offset + count))
+            if [ "$count" -lt "$page_size" ]; then
+              break
+            fi
+          done
+          jq -s 'add // []' /tmp/backup-pages/page-*.json > /tmp/backup/posts-compact.json
+          # Integridade: todo post com id/slug e nenhum id duplicado (offset
+          # ignorado pela API geraria duplicados e o backup falharia aqui).
+          if ! jq -e 'all(.[]; (.id|type)=="number" and (.slug|type)=="string" and (.slug|length)>0) and (length == (map(.id) | unique | length))' /tmp/backup/posts-compact.json > /dev/null; then
+            echo "::error::Backup inválido: post sem id/slug ou id duplicado entre páginas"
+            exit 1
+          fi
+          total_posts=$(jq 'length' /tmp/backup/posts-compact.json)
+          if [ "$total_posts" -eq 0 ]; then
+            echo "::error::Backup com 0 posts publicados; tratando como falha (API respondeu, mas nada foi salvo)"
+            exit 1
+          fi
           code_audit=$(curl -sS --connect-timeout 10 --max-time 60 --proto-redir =https \
             -o /tmp/backup/audit-diag.json -w "%{http_code}" \
             -X POST "$API_URL/posts/self-audit?fix=false&limit=200" \
-            -H "Authorization: Bearer $ADMIN_KEY" || echo "000")
-          total_posts=$(jq 'length' /tmp/backup/posts-compact.json 2>/dev/null || echo "0")
-          failing=$(jq '.failing_count // 0' /tmp/backup/audit-diag.json 2>/dev/null || echo "?")
-          echo "- **Backup compact:** HTTP $code_posts ($total_posts posts) | **Falhas:** $failing" >> "$GITHUB_STEP_SUMMARY"
+            -H "Authorization: Bearer $ADMIN_KEY" || true)
+          code_audit="${code_audit:-000}"
+          echo "Self-audit diagnóstico -> HTTP $code_audit"
+          if [ "$code_audit" != "200" ] && [ "$code_audit" != "201" ]; then
+            echo "::error::Diagnóstico do backup falhou: HTTP $code_audit (esperado 200/201)"
+            cat /tmp/backup/audit-diag.json || true
+            exit 1
+          fi
+          if ! jq -e '(.failing_count|type)=="number"' /tmp/backup/audit-diag.json > /dev/null; then
+            echo "::error::Diagnóstico sem JSON mínimo válido (failing_count numérico)"
+            cat /tmp/backup/audit-diag.json || true
+            exit 1
+          fi
+          failing=$(jq '.failing_count' /tmp/backup/audit-diag.json)
+          echo "- **Backup compact:** $total_posts posts em $page página(s) | **Falhas:** $failing" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Enviar backup como artefato do workflow
         if: ${{ steps.win.outputs.task == 'diagnostic' }}
@@ -239,7 +333,8 @@ jobs:
         with:
           name: blog-backup-diagnostico
           path: /tmp/backup/
-          retention-days: 7
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Autenticar no Google (Indexing API)
         id: google-auth
@@ -312,3 +407,62 @@ jobs:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           command: deploy
+
+  # Alerta de falha (item 13): job separado para o issues:write existir SÓ
+  # aqui — o job atualizar segue com contents:read e o topo com permissions
+  # {}. Sem checkout: GH_REPO diz ao gh qual é o repositório, então este job
+  # não precisa de contents:read nem de nenhum secret além do token do
+  # próprio workflow. Dedup por título exato: se já houver issue aberta,
+  # comenta nela em vez de abrir outra a cada janela (4x/dia). Feche a
+  # issue ao resolver; a próxima falha abre uma nova.
+  # O ci.yml fica sem este alerta de propósito: falha de CI já aparece no
+  # PR/push e, em PR de fork, o token é read-only (issues:write não vale).
+  alertar-falha:
+    name: Alertar falha (issue no GitHub)
+    needs: [atualizar]
+    if: ${{ failure() && needs.atualizar.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Criar ou comentar issue de alerta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          API_URL: ${{ vars.API_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          title="[blog] Workflow atualizar-blog falhou"
+          health_line=""
+          if [ -n "${API_URL:-}" ]; then
+            health_line="- Painel de erros do blog: $API_URL/health/blog"
+          fi
+          body=$(cat <<EOF
+          O workflow **Atualizar blog** falhou e precisa de atenção.
+
+          - Execução: $RUN_URL
+          - Evento: $EVENT_NAME${SCHEDULE:+ (cron: $SCHEDULE)}
+          - Branch/commit: $REF_NAME @ $SHA
+          $health_line
+
+          Abra o link da execução para ver qual etapa falhou (geração, publicação, backup ou deploy).
+          Feche esta issue depois de resolver; se já houver uma aberta, novas falhas comentam nela em vez de duplicar.
+          EOF
+          )
+          existing=$(gh issue list --state open --limit 100 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body "Nova falha do workflow atualizar-blog: $RUN_URL (evento: $EVENT_NAME${SCHEDULE:+, cron: $SCHEDULE}, commit: $SHA)"
+            echo "Issue #$existing já estava aberta; comentário adicionado (sem duplicar)."
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
