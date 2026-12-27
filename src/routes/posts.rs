@@ -202,7 +202,7 @@ pub async fn refresh_all_images(
 
     for post in posts {
         let topic = extract_clean_keyword(&post.title, &post.tags);
-        let urls = image_urls(&state.http, &state.settings, &topic, &post.tags, 3).await;
+        let urls = image_urls(&state.http, &state.settings, Some(&state.db), &topic, &post.tags, 3).await;
         if !urls.is_empty() {
             let cleaned = strip_markdown_images(&post.content);
             let (with_imgs, _) = insert_images(&cleaned, &urls, &post.title);
@@ -317,7 +317,7 @@ pub async fn refresh_images(
         .keyword
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| extract_clean_keyword(&post.title, &post.tags));
-    let urls = image_urls(&state.http, &state.settings, &topic, &post.tags, 3).await;
+    let urls = image_urls(&state.http, &state.settings, Some(&state.db), &topic, &post.tags, 3).await;
     let cleaned = strip_markdown_images(&post.content);
     let (with_imgs, _) = insert_images(&cleaned, &urls, &post.title);
     let final_content = add_attribution(&with_imgs, &urls);

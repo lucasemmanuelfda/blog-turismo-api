@@ -44,6 +44,15 @@ pub struct Settings {
     pub trends_country: String,
     pub news_api_key: String,
     pub validate_images: bool,
+    pub wikimedia_api_url: String,
+    pub openverse_api_url: String,
+    pub pexels_api_key: String,
+    pub pexels_api_url: String,
+    pub pixabay_api_key: String,
+    pub pixabay_api_url: String,
+    pub cf_ai_image_model: String,
+    pub cf_ai_image_api_url: String,
+    pub public_api_url: String,
     pub site_url: String,
 }
 
@@ -88,6 +97,15 @@ impl Default for Settings {
             trends_country: "BR".to_string(),
             news_api_key: String::new(),
             validate_images: true,
+            wikimedia_api_url: "https://commons.wikimedia.org/w/api.php".to_string(),
+            openverse_api_url: "https://api.openverse.org/v1/images/".to_string(),
+            pexels_api_key: String::new(),
+            pexels_api_url: "https://api.pexels.com/v1/search".to_string(),
+            pixabay_api_key: String::new(),
+            pixabay_api_url: "https://pixabay.com/api/".to_string(),
+            cf_ai_image_model: "@cf/black-forest-labs/flux-1-schnell".to_string(),
+            cf_ai_image_api_url: String::new(),
+            public_api_url: "https://blog-turismo-api.onrender.com".to_string(),
             site_url: DEFAULT_SITE_URL.to_string(),
         }
     }
@@ -142,8 +160,12 @@ impl Settings {
             s.github_models_model = v;
         }
 
-        s.cf_ai_account_id = env_or_empty("CF_AI_ACCOUNT_ID");
-        s.cf_ai_api_token = env_or_empty("CF_AI_API_TOKEN");
+        // Canonical names for the user: CLOUDFLARE_ACCOUNT_ID +
+        // CLOUDFLARE_WORKERS_AI_TOKEN (Render env). CF_AI_* kept as alias.
+        s.cf_ai_account_id = non_empty_env("CLOUDFLARE_ACCOUNT_ID")
+            .unwrap_or_else(|| env_or_empty("CF_AI_ACCOUNT_ID"));
+        s.cf_ai_api_token = non_empty_env("CLOUDFLARE_WORKERS_AI_TOKEN")
+            .unwrap_or_else(|| env_or_empty("CF_AI_API_TOKEN"));
         if let Some(v) = non_empty_env("CF_AI_MODEL") {
             s.cf_ai_model = v;
         }
@@ -170,6 +192,33 @@ impl Settings {
         s.news_api_key = env_or_empty("NEWS_API_KEY");
         if let Some(v) = non_empty_env("VALIDATE_IMAGES") {
             s.validate_images = parse_bool(&v, true);
+        }
+        if let Some(v) = non_empty_env("WIKIMEDIA_API_URL") {
+            s.wikimedia_api_url = v;
+        }
+        if let Some(v) = non_empty_env("OPENVERSE_API_URL") {
+            s.openverse_api_url = v;
+        }
+        // Optional free stock-photo keys: without them those fallback
+        // layers are skipped silently. Never hardcode keys here.
+        s.pexels_api_key = env_or_empty("PEXELS_API_KEY");
+        if let Some(v) = non_empty_env("PEXELS_API_URL") {
+            s.pexels_api_url = v;
+        }
+        s.pixabay_api_key = env_or_empty("PIXABAY_API_KEY");
+        if let Some(v) = non_empty_env("PIXABAY_API_URL") {
+            s.pixabay_api_url = v;
+        }
+        // AI cover fallback uses CLOUDFLARE_ACCOUNT_ID +
+        // CLOUDFLARE_WORKERS_AI_TOKEN (aliases CF_AI_ACCOUNT_ID/CF_AI_API_TOKEN).
+        if let Some(v) = non_empty_env("CF_AI_IMAGE_MODEL") {
+            s.cf_ai_image_model = v;
+        }
+        if let Some(v) = non_empty_env("CF_AI_IMAGE_API_URL") {
+            s.cf_ai_image_api_url = v;
+        }
+        if let Some(v) = non_empty_env("PUBLIC_API_URL") {
+            s.public_api_url = v.trim_end_matches('/').to_string();
         }
         if let Some(v) = non_empty_env("SITE_URL") {
             s.site_url = v;
