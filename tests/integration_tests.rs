@@ -29,7 +29,10 @@ use blog_turismo_api::{
         cannibalization::find_cannibalizing_post,
         destinations::{seed_topic_queue, GLOBAL_DESTINATIONS},
         google_indexing::parse_sitemap_locs,
-        images::{add_attribution, extract_clean_keyword, insert_images, is_valid_travel_photo},
+        images::{
+            add_attribution, extract_clean_keyword, image_urls, insert_images,
+            is_valid_travel_photo,
+        },
         memory::{self, MemoryData, MemoryTitle, MemoryTopicSlot, MAX_TOPICS_KEPT},
         research::{is_ecotourism_topic, research_with_sources, ResearchEndpoints},
         slug::{slugify, unique_slug},
@@ -973,4 +976,175 @@ async fn postgres_live_migration_rls_and_crud() {
     let _relinked = crud::backfill_related_posts(&pool).await.expect("relink");
 
     crud::delete_post(&pool, p1.id).await.expect("cleanup p1");
+}
+
+
+#[tokio::test]
+async fn image_fallback_chain_legal_sources_only() {
+    // Wikimedia down -> Openverse supplies a commercial-license photo with
+    // credit; NC-licensed results are rejected; everything down -> no
+    // image at all (post publishes without a cover, never picsum/news).
+    let mock_router = Router::new()
+        .route(
+            "/wikimedia-down",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "down") }),
+        )
+        .route(
+            "/openverse",
+            get(|| async {
+                Json(json!({"results": [
+                    {
+                        "title": "Chapada foto nao comercial",
+                        "url": "https://live.staticflickr.com/1/nc.jpg",
+                        "foreign_landing_url": "https://flickr.com/photos/x/1",
+                        "creator": "Autor NC",
+                        "license": "by-nc",
+                        "license_version": "4.0",
+                        "filetype": "jpg",
+                        "width": 2400,
+                        "height": 1600
+                    },
+                    {
+                        "title": "Cachoeira na Chapada dos Veadeiros",
+                        "url": "https://live.staticflickr.com/2/veadeiros.jpg",
+                        "foreign_landing_url": "https://flickr.com/photos/x/2",
+                        "creator": "Ana Souza",
+                        "license": "by-sa",
+                        "license_version": "4.0",
+                        "filetype": "jpg",
+                        "width": 2400,
+                        "height": 1600
+                    }
+                ]}))
+            }),
+        )
+        .route(
+            "/openverse-nc-only",
+            get(|| async {
+                Json(json!({"results": [{
+                    "title": "Chapada somente NC",
+                    "url": "https://live.staticflickr.com/3/nc.jpg",
+                    "foreign_landing_url": "https://flickr.com/photos/x/3",
+                    "creator": "Autor NC",
+                    "license": "by-nc-nd",
+                    "license_version": "4.0",
+                    "filetype": "jpg",
+                    "width": 2400,
+                    "height": 1600
+                }]}))
+            }),
+        )
+        .route(
+            "/workers-ai",
+            post(|| async {
+                let mut jpeg = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+                jpeg.resize(12_000, 0xAB);
+                Json(json!({
+                    "success": true,
+                    "result": {"image": blog_turismo_api::services::images::encode_base64(&jpeg)}
+                }))
+            }),
+        )
+        .route(
+            "/pexels",
+            get(|| async {
+                Json(json!({"photos": [{
+                    "alt": "Waterfall in Chapada dos Veadeiros",
+                    "photographer": "Foto Autor",
+                    "url": "https://www.pexels.com/photo/123/",
+                    "width": 2400,
+                    "height": 1600,
+                    "src": {"large2x": "https://images.pexels.com/photos/123/veadeiros.jpeg"}
+                }]}))
+            }),
+        );
+    let base = spawn_mock_server(mock_router).await;
+    let http = reqwest::Client::new();
+    let tags = vec!["chapada-dos-veadeiros".to_string()];
+
+    // 1. Wikimedia fails -> Openverse BY-SA photo, NC one rejected, credit kept.
+    let mut settings = default_settings();
+    settings.wikimedia_api_url = format!("{base}/wikimedia-down");
+    settings.openverse_api_url = format!("{base}/openverse");
+    let urls = image_urls(&http, &settings, None, "Chapada dos Veadeiros", &tags, 3).await;
+    assert_eq!(urls, vec!["https://live.staticflickr.com/2/veadeiros.jpg"]);
+    let (with_img, cover) = insert_images(
+        "Parágrafo um.\n\nParágrafo dois.\n\nParágrafo três.\n\nParágrafo quatro.",
+        &urls,
+        "Chapada dos Veadeiros",
+    );
+    assert_eq!(cover, urls[0]);
+    assert!(with_img.contains("Ana Souza (CC BY-SA 4.0) — via Openverse"), "{with_img}");
+    let attributed = add_attribution(&with_img, &urls);
+    assert!(attributed.contains("*Fotos: Ana Souza (CC BY-SA 4.0) — via Openverse"), "{attributed}");
+
+    // 2. Openverse only NC -> rejected; no Pexels/Pixabay key -> no image.
+    settings.openverse_api_url = format!("{base}/openverse-nc-only");
+    let urls = image_urls(&http, &settings, None, "Chapada dos Veadeiros", &tags, 3).await;
+    assert!(urls.is_empty(), "licença NC nunca entra: {urls:?}");
+
+    // 3. With a Pexels key configured, the stock layer fills in.
+    settings.pexels_api_key = "chave-de-teste".to_string();
+    settings.pexels_api_url = format!("{base}/pexels");
+    let urls = image_urls(&http, &settings, None, "Chapada dos Veadeiros", &tags, 3).await;
+    assert_eq!(urls, vec!["https://images.pexels.com/photos/123/veadeiros.jpeg"]);
+    let attributed = add_attribution("Texto.", &urls);
+    assert!(attributed.contains("Foto Autor (Pexels License) — via Pexels"), "{attributed}");
+
+    // 4. Everything down / no keys -> empty, never a placeholder.
+    settings.pexels_api_key = String::new();
+    settings.openverse_api_url = format!("{base}/wikimedia-down");
+    let urls = image_urls(&http, &settings, None, "Chapada dos Veadeiros", &tags, 3).await;
+    assert!(urls.is_empty());
+
+    // 5. No real photo + Workers AI configured -> AI illustrative cover,
+    //    credited as AI-generated and served by this API.
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    settings.cf_ai_account_id = "conta-teste".to_string();
+    settings.cf_ai_api_token = "token-de-teste".to_string();
+    settings.cf_ai_image_api_url = format!("{base}/workers-ai");
+    let urls = image_urls(
+        &http,
+        &settings,
+        Some(&pool),
+        "Chapada dos Veadeiros",
+        &tags,
+        3,
+    )
+    .await;
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(
+        urls[0].starts_with("https://blog-turismo-api.onrender.com/images/ai/")
+            && urls[0].ends_with(".jpg"),
+        "{}",
+        urls[0]
+    );
+    let (with_img, cover) = insert_images(
+        "Parágrafo um.\n\nParágrafo dois.\n\nParágrafo três.\n\nParágrafo quatro.",
+        &urls,
+        "Chapada dos Veadeiros",
+    );
+    assert_eq!(cover, urls[0]);
+    assert!(
+        with_img.contains("Imagem ilustrativa gerada por IA"),
+        "{with_img}"
+    );
+    assert!(
+        with_img.contains("![Imagem ilustrativa gerada por IA inspirada em"),
+        "{with_img}"
+    );
+
+    // 6. AI not configured -> still no cover (never a placeholder).
+    settings.cf_ai_api_token = String::new();
+    let urls = image_urls(
+        &http,
+        &settings,
+        Some(&pool),
+        "Chapada dos Veadeiros",
+        &tags,
+        3,
+    )
+    .await;
+    assert!(urls.is_empty());
 }

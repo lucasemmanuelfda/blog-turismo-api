@@ -117,7 +117,7 @@ pub async fn generate_and_persist_post(
         category = Some(crud::get_or_create_category(&state.db, cat_name, None).await?);
     }
 
-    let urls = image_urls(&state.http, &state.settings, topic, &data.tags, 3).await;
+    let urls = image_urls(&state.http, &state.settings, Some(&state.db), topic, &data.tags, 3).await;
     let (with_imgs, cover) = insert_images(&data.content, &urls, &title);
     let with_attribution = add_attribution(&with_imgs, &urls);
     // Deterministic autofix (H1, tables, blocked affiliates, alt, credit)

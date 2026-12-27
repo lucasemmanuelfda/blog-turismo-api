@@ -35,3 +35,12 @@ services:
         value: BR
       - key: NEWS_API_KEY
         sync: false
+      # Fallback legal de imagens (opcionais; sem eles a camada é pulada)
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_WORKERS_AI_TOKEN
+        sync: false
+      - key: PEXELS_API_KEY
+        sync: false
+      - key: PIXABAY_API_KEY
+        sync: false
