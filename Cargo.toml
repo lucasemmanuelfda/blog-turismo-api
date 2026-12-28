@@ -15,7 +15,7 @@ futures = "0.3"
 # rust_crypto = Rust puro, sem build C (aws_lc_rs) no Render/distroless.
 jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
 pulldown-cmark = "0.12"
-quick-xml = "0.37"
+quick-xml = "0.41"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
 serde = { version = "1", features = ["derive"] }

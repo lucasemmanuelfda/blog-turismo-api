@@ -97,17 +97,23 @@ pub fn purge_old_entries(data: &mut BTreeMap<String, Vec<String>>, today: NaiveD
 /// Parses `<item><title>...</title></item>` entries from Google Trends public RSS XML.
 pub fn parse_trends_rss(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // No trim_text: entities arrive as separate GeneralRef events, so
+    // trimming each chunk would eat the spaces around e.g. `&amp;`.
+    // Accumulate the whole title and trim once at `</title>`.
     let mut buf = Vec::new();
     let mut in_item = false;
     let mut in_title = false;
+    let mut current = String::new();
     let mut titles = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
                 b"item" => in_item = true,
-                b"title" if in_item => in_title = true,
+                b"title" if in_item => {
+                    in_title = true;
+                    current.clear();
+                }
                 _ => {}
             },
             Ok(Event::End(ref e)) => match e.name().as_ref() {
@@ -115,24 +121,29 @@ pub fn parse_trends_rss(xml: &str) -> Vec<String> {
                     in_item = false;
                     in_title = false;
                 }
-                b"title" => in_title = false,
+                b"title" if in_item && in_title => {
+                    in_title = false;
+                    let s = current.trim().to_string();
+                    if !s.is_empty() {
+                        titles.push(s);
+                    }
+                }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_item && in_title => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim().to_string();
-                    if !s.is_empty() {
-                        titles.push(s);
+                if let Ok(t) = e.xml10_content() {
+                    if let Ok(t) = quick_xml::escape::unescape(&t) {
+                        current.push_str(&t);
                     }
                 }
             }
             Ok(Event::CData(e)) if in_item && in_title => {
                 if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    let s = t.trim().to_string();
-                    if !s.is_empty() {
-                        titles.push(s);
-                    }
+                    current.push_str(t);
                 }
+            }
+            Ok(Event::GeneralRef(e)) if in_item && in_title => {
+                crate::services::push_general_ref(&mut current, &e);
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}

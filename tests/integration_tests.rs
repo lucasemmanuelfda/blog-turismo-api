@@ -805,16 +805,19 @@ async fn research_images_trends_memory_slug_and_cli_helpers() {
     assert!(!get_seasonal_topics(5).is_empty());
     assert!(!get_seasonal_topics(7).is_empty());
     assert!(!get_seasonal_topics(10).is_empty());
-    let rss = "<rss><channel><item><title>Bonito MS</title></item><item><title>Gramado</title></item></channel></rss>";
-    assert_eq!(parse_trends_rss(rss), vec!["Bonito MS", "Gramado"]);
+    let rss = "<rss><channel><item><title>Bonito MS</title></item><item><title>Gramado</title></item><item><title>Praia &amp; Sol</title></item></channel></rss>";
+    assert_eq!(parse_trends_rss(rss), vec!["Bonito MS", "Gramado", "Praia & Sol"]);
     let mut cache = std::collections::BTreeMap::new();
     let today = chrono::Utc::now().date_naive();
     cache.insert((today - Duration::days(10)).format("%Y-%m-%d").to_string(), vec!["old".into()]);
     cache.insert(today.format("%Y-%m-%d").to_string(), vec!["new".into()]);
     purge_old_entries(&mut cache, today);
     assert_eq!(cache.len(), 1);
-    let sitemap = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/</loc></url></urlset>"#;
-    assert_eq!(parse_sitemap_locs(sitemap), vec!["https://example.com/"]);
+    let sitemap = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://example.com/</loc></url><url><loc>https://example.com/?a=1&amp;b=2</loc></url></urlset>"#;
+    assert_eq!(
+        parse_sitemap_locs(sitemap),
+        vec!["https://example.com/", "https://example.com/?a=1&b=2"]
+    );
 
     // Memory purge & DB persistence + Reflexion + CLI seed/stats
     let pool = db::connect("sqlite::memory:").await.unwrap();
