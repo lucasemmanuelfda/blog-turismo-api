@@ -405,11 +405,11 @@ pub async fn wikimedia_search(
                 return Vec::new();
             }
             Err(e) if attempt < 2 => {
-                tracing::debug!(error = %e, attempt, "Wikimedia Commons retry");
+                tracing::debug!(error = %e.without_url(), attempt, "Wikimedia Commons retry");
                 tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Wikimedia Commons indisponível");
+                tracing::warn!(error = %e.without_url(), "Wikimedia Commons indisponível");
                 return Vec::new();
             }
         }
@@ -492,6 +492,8 @@ fn is_valid_fallback_photo(title: &str, width: Option<u64>, height: Option<u64>)
     true
 }
 
+// Logs de erro usam without_url(): a chave do Pixabay vai na query
+// string e o Display do reqwest inclui a URL completa.
 async fn get_json_retry(
     client: &Client,
     url: &str,
@@ -529,11 +531,11 @@ async fn get_json_retry(
                 return None;
             }
             Err(e) if attempt + 1 < attempts => {
-                tracing::debug!(error = %e, attempt, source, "fonte de imagens retry");
+                tracing::debug!(error = %e.without_url(), attempt, source, "fonte de imagens retry");
                 tokio::time::sleep(Duration::from_millis(300 * (attempt + 1))).await;
             }
             Err(e) => {
-                tracing::warn!(error = %e, source, "fonte de imagens indisponível");
+                tracing::warn!(error = %e.without_url(), source, "fonte de imagens indisponível");
                 return None;
             }
         }
@@ -659,7 +661,7 @@ pub async fn pexels_search(
             None
         }
         Err(e) => {
-            tracing::warn!(error = %e, source = "pexels", "fonte de imagens indisponível");
+            tracing::warn!(error = %e.without_url(), source = "pexels", "fonte de imagens indisponível");
             None
         }
     };
@@ -892,7 +894,7 @@ pub async fn ai_generated_cover(
             None
         }
         Err(e) => {
-            tracing::warn!(error = %e, source = "workers-ai", "geração de imagem indisponível");
+            tracing::warn!(error = %e.without_url(), source = "workers-ai", "geração de imagem indisponível");
             None
         }
     }?;
