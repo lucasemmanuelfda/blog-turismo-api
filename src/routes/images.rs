@@ -27,10 +27,19 @@ pub async fn ai_image(
     let Some(jpeg) = decode_base64_pub(&b64) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
+    // Only ever serve a real JPEG of sane size, whatever is in the DB.
+    if !(10_000..=5_000_000).contains(&jpeg.len())
+        || jpeg.first() != Some(&0xFF)
+        || jpeg.get(1) != Some(&0xD8)
+    {
+        return (StatusCode::NOT_FOUND, "not found").into_response();
+    }
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/jpeg"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox"),
             (
                 header::CACHE_CONTROL,
                 "public, max-age=31536000, immutable",

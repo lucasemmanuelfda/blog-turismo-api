@@ -14,7 +14,7 @@ use crate::{
     db::DbPool,
     schemas::{PostRead, PostStatus, StructuredMeta, TravelMeta},
     services::{
-        images::{is_image_url_live, ATTRIBUTION, BAD_TERMS},
+        images::{is_image_url_live, is_public_http_url, ATTRIBUTION, BAD_TERMS},
         slug::norm_text,
     },
     timeutil::utcnow,
@@ -300,6 +300,9 @@ pub fn classify_category_name(title: &str, tags: &[String]) -> &'static str {
 }
 
 async fn is_http_link_live(client: &Client, url: &str) -> bool {
+    if !is_public_http_url(url) {
+        return false;
+    }
     if is_skip_domain(url) {
         return true;
     }

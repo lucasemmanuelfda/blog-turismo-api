@@ -200,8 +200,69 @@ pub fn is_valid_travel_photo(
     !BAD_TERMS.iter().any(|term| title_lower.contains(term))
 }
 
+/// SSRF guard for URLs that come from third-party APIs / AI content:
+/// only http(s), no embedded credentials, and the host must not be
+/// localhost, an intranet name, or a private/reserved IP literal.
+/// (A public hostname that resolves to a private address via DNS is
+/// not covered here; redirects are followed by reqwest as before.)
+pub fn is_public_http_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost"
+        || !host.contains('.')
+        || [".localhost", ".local", ".internal", ".intranet", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let [a, b, c, _] = ip.octets();
+            !(a == 0
+                || a == 10
+                || a == 127
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 0 && c == 0)
+                || (a == 192 && b == 0 && c == 2)
+                || (a == 192 && b == 88 && c == 99)
+                || (a == 192 && b == 168)
+                || (a == 198 && (b == 18 || b == 19))
+                || (a == 198 && b == 51 && c == 100)
+                || (a == 203 && b == 0 && c == 113)
+                || a >= 224)
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_public_http_url(&format!("http://{v4}/"));
+            }
+            let seg = ip.segments();
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8))
+        }
+        Err(_) => true,
+    }
+}
+
 pub async fn is_image_url_live(client: &Client, url: &str) -> bool {
-    if url.is_empty() || !(url.starts_with("http://") || url.starts_with("https://")) {
+    if !is_public_http_url(url) {
         return false;
     }
     if let Ok(guard) = LIVE_CACHE.read() {
@@ -844,7 +905,7 @@ pub async fn ai_generated_cover(
         .and_then(|r| r.get("image"))
         .and_then(|v| v.as_str())?;
     let jpeg = decode_base64_pub(b64)?;
-    if jpeg.len() < 10_000 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+    if !(10_000..=5_000_000).contains(&jpeg.len()) || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
         tracing::warn!(source = "workers-ai", "imagem gerada inválida");
         return None;
     }
@@ -1114,6 +1175,32 @@ mod tests {
         });
         assert_eq!(credit_from_extmetadata(&only_license).as_deref(), Some("CC0"));
         assert_eq!(credit_from_extmetadata(&json!({})), None);
+    }
+
+    #[test]
+    fn public_http_url_blocks_private_and_intranet_hosts() {
+        for blocked in [
+            "http://127.0.0.1/admin",
+            "http://2130706433/admin",
+            "http://10.0.0.5/x.jpg",
+            "http://172.16.1.1/x.jpg",
+            "http://192.168.0.1/x.jpg",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/x.jpg",
+            "http://[::ffff:127.0.0.1]/x.jpg",
+            "http://[fe80::1]/x.jpg",
+            "https://localhost/x.jpg",
+            "https://servidor.local/x.jpg",
+            "https://intranet/x.jpg",
+            "https://user:pass@upload.wikimedia.org/x.jpg",
+            "file:///etc/passwd",
+        ] {
+            assert!(!is_public_http_url(blocked), "{blocked}");
+        }
+        assert!(is_public_http_url(
+            "https://upload.wikimedia.org/wikipedia/commons/a/ab/Foto.jpg"
+        ));
+        assert!(is_public_http_url("https://images.pexels.com/photos/1/x.jpg"));
     }
 
     #[test]

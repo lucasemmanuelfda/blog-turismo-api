@@ -47,8 +47,21 @@ pub async fn list_posts(
     if !(1..=200).contains(&query.limit) {
         return Err(AppError::unprocessable("limit deve estar entre 1 e 200"));
     }
-    if query.offset < 0 {
-        return Err(AppError::unprocessable("offset deve ser >= 0"));
+    if !(0..=100_000).contains(&query.offset) {
+        return Err(AppError::unprocessable(
+            "offset deve estar entre 0 e 100000",
+        ));
+    }
+    if query.q.as_deref().is_some_and(|q| q.chars().count() > 200)
+        || query
+            .category
+            .as_deref()
+            .is_some_and(|c| c.chars().count() > 100)
+        || query.tag.as_deref().is_some_and(|t| t.chars().count() > 100)
+    {
+        return Err(AppError::unprocessable(
+            "q deve ter até 200 caracteres; category/tag até 100",
+        ));
     }
     if let Some(ref st) = query.status {
         if !matches!(st.as_str(), "draft" | "scheduled" | "published") {
@@ -58,7 +71,8 @@ pub async fn list_posts(
         }
     }
 
-    let effective_status: Option<&str> = if is_admin(&headers, &state.settings) {
+    let admin = is_admin(&headers, &state.settings);
+    let effective_status: Option<&str> = if admin {
         query.status.as_deref()
     } else {
         if let Some(ref st) = query.status {
@@ -71,7 +85,7 @@ pub async fn list_posts(
         Some("published")
     };
 
-    let posts = crud::list_posts(
+    let mut posts = crud::list_posts(
         &state.db,
         ListPostsFilter {
             status: effective_status,
@@ -85,7 +99,21 @@ pub async fn list_posts(
         },
     )
     .await?;
+    if !admin {
+        for post in &mut posts {
+            strip_internal_fields(post);
+        }
+    }
     Ok(Json(posts))
+}
+
+/// Internal editorial fields never go to anonymous readers: the image
+/// generation prompt and any author name/bio the AI may have filled in
+/// (the site does not publish an author name). Admin keeps full access.
+fn strip_internal_fields(post: &mut PostRead) {
+    post.image_prompt = None;
+    post.structured_meta.author_name.clear();
+    post.structured_meta.author_bio.clear();
 }
 
 pub async fn publish_due(
@@ -246,12 +274,15 @@ pub async fn get_post(
         crud::get_post_by_slug_or_redirect(&state.db, &slug_or_id).await?
     };
 
-    let Some(post) = post_opt else {
+    let Some(mut post) = post_opt else {
         return Err(AppError::not_found("Post não encontrado"));
     };
-    if post.status != crate::schemas::PostStatus::Published && !is_admin(&headers, &state.settings)
-    {
+    let admin = is_admin(&headers, &state.settings);
+    if post.status != crate::schemas::PostStatus::Published && !admin {
         return Err(AppError::not_found("Post não encontrado"));
+    }
+    if !admin {
+        strip_internal_fields(&mut post);
     }
 
     let mut resp_headers = HeaderMap::new();
