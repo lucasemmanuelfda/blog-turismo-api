@@ -191,6 +191,10 @@ function check(label, cond) {
 
 async function run() {
   // Home
+  // HTTP puro redireciona pra HTTPS (301 GET, preserva path+query)
+  const httpRes = await worker.fetch({ url: "http://exemplo.workers.dev/post/x/?utm=1" }, {}, {});
+  check("http redireciona 301 https", httpRes.status === 301 && httpRes.headers.get("Location") === "https://exemplo.workers.dev/post/x/?utm=1");
+
   const homeRes = await worker.fetch({ url: SITE + "/" }, {}, {});
   const home = await homeRes.text();
   check("home status 200", homeRes.status === 200);
