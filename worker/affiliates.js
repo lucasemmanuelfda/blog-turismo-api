@@ -54,6 +54,13 @@ export const VALID_IATA_CODES = new Set([
   "LAX", "SFO", "LAS", "ORD", "MDW", "YYZ", "MEX", "CUN", "EZE", "AEP", "BRC", "MVD",
   "SCL", "LIM", "CUZ", "BOG", "CTG", "PTY", "PUJ", "NRT", "HND", "KIX",
   "ICN", "BKK", "SIN", "SYD", "CPT", "JNB",
+  // Destinos da fila global (destinations.rs) com aeroporto próprio/gateway
+  // correto — sem estes códigos o parseTravelMeta zerava o iata_code e o
+  // botão Aviasales nunca hidratava {IATA} (correção 28/12/2026).
+  "FAO", "SVQ", "FLR", "VCE", "EDI", "PRG", "VIE", "BER", "JTR", "ASR",
+  "DUB", "DBV", "GDN", "MDZ", "CJC", "PUQ", "MDE", "UYU", "UIO", "YVR",
+  "YUL", "CNX", "KBV", "HKT", "DPS", "HAN", "SAI", "AMM", "RAK", "CAI",
+  "LXR", "ZNZ", "MRU", "NBO", "MEL", "AKL", "ZQN", "OOL",
 ]);
 
 export const AFFILIATE_PROGRAMS = {

@@ -626,6 +626,12 @@ async function run() {
 
   // ===== Fase 4: SEO Técnico, compact=true, Anti-duplicação, Imagens e KV Cache =====
   check("fase4 iata ORD e MDW liberados", VALID_IATA_CODES.has("ORD") && VALID_IATA_CODES.has("MDW"));
+  // Whitelist cobre todos os destinos da fila global (destinations.rs) com
+  // IATA corrigido 28/12/2026; sem isso parseTravelMeta zerava o código.
+  check(
+    "iata whitelist cobre destinos corrigidos",
+    ["MEL", "RAK", "AKL", "ZQN", "OOL", "CAI", "LXR", "ZNZ", "NBO", "MRU", "AMM", "DPS", "HAN", "SAI", "VIE", "BER", "PRG", "DUB", "DBV", "FAO", "SVQ", "YVR", "YUL", "GDN", "HKT"].every((c) => VALID_IATA_CODES.has(c))
+  );
 
   const listUrls = fetchedApiUrls.filter((u) => u.includes("/posts?"));
   check("fase4 home/rss/llms compact=true e sitemap minimal=true", listUrls.length >= 4 && listUrls.every((u) => u.includes("compact=true") || u.includes("minimal=true")) && listUrls.some((u) => u.includes("minimal=true")));
