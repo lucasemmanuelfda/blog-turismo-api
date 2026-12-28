@@ -90,9 +90,12 @@ pub async fn get_access_token(client: &Client, credentials_source: &str) -> Resu
 
 pub fn parse_sitemap_locs(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // No trim_text: entities arrive as separate GeneralRef events
+    // (a loc with `?a=1&amp;b=2` is Text + GeneralRef + Text), so
+    // accumulate the whole loc and trim once at `</loc>`.
     let mut buf = Vec::new();
     let mut in_loc = false;
+    let mut current = String::new();
     let mut locs = Vec::new();
 
     loop {
@@ -101,25 +104,33 @@ pub fn parse_sitemap_locs(xml: &str) -> Vec<String> {
                 let local = e.local_name();
                 if local.as_ref() == b"loc" {
                     in_loc = true;
+                    current.clear();
                 }
             }
             Ok(Event::End(ref e)) => {
                 let local = e.local_name();
-                if local.as_ref() == b"loc" {
+                if local.as_ref() == b"loc" && in_loc {
                     in_loc = false;
+                    let s = current.trim().to_string();
+                    if !s.is_empty() {
+                        locs.push(s);
+                    }
                 }
             }
             Ok(Event::Text(e)) if in_loc => {
-                // quick-xml >= 0.38 removed BytesText::unescape();
-                // decode (xml10_content) + escape::unescape is equivalent.
                 if let Ok(t) = e.xml10_content() {
                     if let Ok(t) = quick_xml::escape::unescape(&t) {
-                        let s = t.trim().to_string();
-                        if !s.is_empty() {
-                            locs.push(s);
-                        }
+                        current.push_str(&t);
                     }
                 }
+            }
+            Ok(Event::CData(e)) if in_loc => {
+                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
+                    current.push_str(t);
+                }
+            }
+            Ok(Event::GeneralRef(e)) if in_loc => {
+                crate::services::push_general_ref(&mut current, &e);
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
