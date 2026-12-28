@@ -1068,7 +1068,7 @@ async function fetchWithRetry(url, options = {}, retries = 2) {
   for (let i = 0; i <= retries; i++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(9000), ...options });
-      if ([502, 503, 504].includes(res.status) && i < retries) {
+      if ([500, 502, 503, 504].includes(res.status) && i < retries) {
         await new Promise((r) => setTimeout(r, 500 * (i + 1)));
         continue;
       }
@@ -1527,6 +1527,46 @@ function travelHtml(post, env = {}) {
   return renderHotelBookingBlock(post, env);
 }
 
+// Posts Tier A / piloto de afiliados: recebem boost no "Leia também" para
+// concentrar links internos (e tráfego) onde há potencial de clique.
+// Relevância (tag específica do destino) ainda pesa mais que o boost.
+const RELATED_BOOST_SLUGS = new Set([
+  "roteiro-de-3-dias-em-lisboa-bairros-mirantes-e-batevoltas",
+  "nova-york-em-5-dias-bairros-metro-e-economia",
+  "kyoto-japao-templos-tradicoes-e-a-melhor-epoca",
+  "osaka-comida-de-rua-e-batevoltas-imperdiveis",
+  "buenos-aires-em-4-dias-bairros-tango-e-cambio",
+  "miami-florida-praias-bairros-e-compras-em-4-dias",
+  "sydney-opera-praias-e-blue-mountains-em-5-dias",
+  "johannesburgo-kruger-safari-completo-em-7-dias",
+  "guia-pratico-de-fernando-de-noronha-praias-e-taxas",
+  "maragogi-a-sao-miguel-dos-milagres-roteiro-de-7-dias",
+  "lencois-maranhenses-como-escolher-entre-barreirinhas-atins-e-santo-amaro",
+  "como-usar-esim-em-viagens-internacionais-guia-pratico",
+  "guia-chicago-citypass-vale-a-pena-e-como-economizar",
+]);
+const GENERIC_TAGS = new Set([
+  "viagem", "ecoturismo", "praias", "roteiro", "roteiros", "turismo",
+  "natureza", "dicas de viagem", "roteiro de viagem", "planejamento",
+  "brasil", "aventura", "cultura", "gastronomia", "trilhas", "cachoeiras",
+]);
+
+function normTag(t) {
+  return String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+}
+
+function relatedScore(post, cand) {
+  const postTags = new Set((post?.tags || []).map(normTag));
+  let score = 0;
+  for (const t of cand?.tags || []) {
+    const nt = normTag(t);
+    if (postTags.has(nt)) score += GENERIC_TAGS.has(nt) ? 1 : 4;
+  }
+  if (post?.category?.slug && cand?.category?.slug === post.category.slug) score += 2;
+  if (RELATED_BOOST_SLUGS.has(cand?.slug)) score += 3;
+  return score;
+}
+
 function relatedHtml(post, extraPosts = []) {
   const seen = new Set([post?.slug]);
   const items = [];
@@ -1534,8 +1574,13 @@ function relatedHtml(post, extraPosts = []) {
     items.push(post.related_post);
     seen.add(post.related_post.slug);
   }
-  for (const cand of extraPosts || []) {
-    if (!cand || !cand.slug || seen.has(cand.slug)) continue;
+  // Pool ordenado por relevância (tag/categoria) + boost Tier A; empate
+  // mantém a ordem da API (mais recentes primeiro, sort estável).
+  const ranked = [...(extraPosts || [])]
+    .filter((cand) => cand && cand.slug && !seen.has(cand.slug))
+    .sort((a, b) => relatedScore(post, b) - relatedScore(post, a));
+  for (const cand of ranked) {
+    if (seen.has(cand.slug)) continue;
     seen.add(cand.slug);
     items.push(cand);
     if (items.length >= 3) break;
@@ -1588,7 +1633,7 @@ function shareBarHtml(post, canonical, position = "bottom") {
 async function postPage(request, origin, slug, env = {}) {
   if (String(slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
   // Relacionados não dependem do post: busca em paralelo (API leva 1-3s/chamada).
-  const relatedPromise = fetchPosts(6, 0, { compact: "true" }).catch((e) => {
+  const relatedPromise = fetchPosts(36, 0, { compact: "true" }).catch((e) => {
     console.error("related API falhou:", e);
     return [];
   });
@@ -2091,7 +2136,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v14";
+    const CACHE_VERSION = "v15";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||
