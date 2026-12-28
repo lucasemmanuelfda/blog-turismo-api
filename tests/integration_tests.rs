@@ -30,7 +30,7 @@ use blog_turismo_api::{
         destinations::{seed_topic_queue, GLOBAL_DESTINATIONS},
         google_indexing::parse_sitemap_locs,
         images::{
-            add_attribution, extract_clean_keyword, image_urls, insert_images,
+            add_attribution, encode_base64, extract_clean_keyword, image_urls, insert_images,
             is_valid_travel_photo,
         },
         memory::{self, MemoryData, MemoryTitle, MemoryTopicSlot, MAX_TOPICS_KEPT},
@@ -135,6 +135,52 @@ async fn health_and_head_endpoints() {
     assert!(bj.get("problemas").is_none());
     assert!(bj["posts"]["published"].is_number());
     assert!(bj["fila_temas"]["pending"].is_number());
+}
+
+#[tokio::test]
+async fn security_headers_on_api_responses() {
+    let (app, state) = test_app(default_settings()).await;
+
+    for uri in ["/health/blog", "/posts", "/rota-que-nao-existe"] {
+        let (_, headers, _) = send(&app, "GET", uri, None, None).await;
+        let get = |name: &str| {
+            headers
+                .get(name)
+                .unwrap_or_else(|| panic!("{uri} sem header {name}"))
+                .to_str()
+                .unwrap()
+                .to_string()
+        };
+        assert!(get("strict-transport-security").contains("max-age=31536000"), "{uri}");
+        assert_eq!(get("x-content-type-options"), "nosniff", "{uri}");
+        assert_eq!(get("x-frame-options"), "DENY", "{uri}");
+        assert!(get("content-security-policy").contains("default-src 'none'"), "{uri}");
+        assert!(get("content-security-policy").contains("frame-ancestors 'none'"), "{uri}");
+        assert_eq!(get("referrer-policy"), "no-referrer", "{uri}");
+        assert!(get("permissions-policy").contains("camera=()"), "{uri}");
+        assert_eq!(get("cache-control"), "no-store", "{uri}");
+    }
+
+    // /images/ai keeps its own CSP + immutable cache (middleware only
+    // fills in absent headers) and still gains the rest.
+    let id = "0123456789abcdef0123456789abcdef";
+    let mut jpeg = vec![0xFF, 0xD8];
+    jpeg.resize(10_000, 0);
+    crud::set_setting(&state.db, &format!("ai_image:{id}"), &encode_base64(&jpeg))
+        .await
+        .unwrap();
+    let (st, headers, _) = send(&app, "GET", &format!("/images/ai/{id}.jpg"), None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        headers.get("content-security-policy").unwrap(),
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(
+        headers.get("cache-control").unwrap(),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+    assert!(headers.get("strict-transport-security").is_some());
 }
 
 #[tokio::test]
