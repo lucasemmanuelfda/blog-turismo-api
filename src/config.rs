@@ -4,7 +4,7 @@ pub const DEFAULT_CORS_ORIGINS: &str =
     "https://blog-turismo-api.lucasemmanuel2005.workers.dev,http://localhost:8000,http://127.0.0.1:8000";
 pub const DEFAULT_SITE_URL: &str = "https://blog-turismo-api.lucasemmanuel2005.workers.dev";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Settings {
     pub environment: String,
     pub host: String,
@@ -54,6 +54,32 @@ pub struct Settings {
     pub cf_ai_image_api_url: String,
     pub public_api_url: String,
     pub site_url: String,
+}
+
+/// Manual Debug: secrets (keys/tokens/database URL) are never printed,
+/// so a stray `{:?}` in a log line cannot leak credentials.
+impl std::fmt::Debug for Settings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Settings")
+            .field("environment", &self.environment)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("admin_key", &"<redacted>")
+            .field("cors_origins", &self.cors_origins)
+            .field("database_url", &"<redacted>")
+            .field("ai_base_url", &self.ai_base_url)
+            .field("ai_api_key", &"<redacted>")
+            .field("ai_model", &self.ai_model)
+            .field("ai_secondary_api_key", &"<redacted>")
+            .field("ai_fallback_api_key", &"<redacted>")
+            .field("github_models_token", &"<redacted>")
+            .field("cf_ai_api_token", &"<redacted>")
+            .field("news_api_key", &"<redacted>")
+            .field("pexels_api_key", &"<redacted>")
+            .field("pixabay_api_key", &"<redacted>")
+            .field("site_url", &self.site_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Settings {
