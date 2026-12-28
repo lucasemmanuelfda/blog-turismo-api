@@ -110,10 +110,14 @@ pub fn parse_sitemap_locs(xml: &str) -> Vec<String> {
                 }
             }
             Ok(Event::Text(e)) if in_loc => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim().to_string();
-                    if !s.is_empty() {
-                        locs.push(s);
+                // quick-xml >= 0.38 removed BytesText::unescape();
+                // decode (xml10_content) + escape::unescape is equivalent.
+                if let Ok(t) = e.xml10_content() {
+                    if let Ok(t) = quick_xml::escape::unescape(&t) {
+                        let s = t.trim().to_string();
+                        if !s.is_empty() {
+                            locs.push(s);
+                        }
                     }
                 }
             }

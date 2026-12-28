@@ -119,10 +119,14 @@ pub fn parse_trends_rss(xml: &str) -> Vec<String> {
                 _ => {}
             },
             Ok(Event::Text(e)) if in_item && in_title => {
-                if let Ok(t) = e.unescape() {
-                    let s = t.trim().to_string();
-                    if !s.is_empty() {
-                        titles.push(s);
+                // quick-xml >= 0.38 removed BytesText::unescape();
+                // decode (xml10_content) + escape::unescape is equivalent.
+                if let Ok(t) = e.xml10_content() {
+                    if let Ok(t) = quick_xml::escape::unescape(&t) {
+                        let s = t.trim().to_string();
+                        if !s.is_empty() {
+                            titles.push(s);
+                        }
                     }
                 }
             }
