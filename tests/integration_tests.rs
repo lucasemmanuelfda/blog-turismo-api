@@ -1197,3 +1197,68 @@ async fn image_fallback_chain_legal_sources_only() {
     .await;
     assert!(urls.is_empty());
 }
+
+#[tokio::test]
+async fn destinations_iata_correto_e_seed_reconcilia_fila_pendente() {
+    // IATA do próprio destino (não hub de outra cidade/país): regressão de
+    // Melbourne=SYD, Marrakech=MAD, Cairo/Luxor/Zanzibar/Nairóbi=DOH etc.
+    let iata_of = |dest: &str| {
+        GLOBAL_DESTINATIONS
+            .iter()
+            .find(|(_, d, ..)| *d == dest)
+            .map(|(.., iata)| *iata)
+    };
+    for (dest, expected) in [
+        ("Melbourne", "MEL"),
+        ("Marrakech", "RAK"),
+        ("Auckland", "AKL"),
+        ("Queenstown", "ZQN"),
+        ("Gold Coast", "OOL"),
+        ("Cairo", "CAI"),
+        ("Luxor", "LXR"),
+        ("Zanzibar", "ZNZ"),
+        ("Nairóbi", "NBO"),
+        ("Sydney", "SYD"),
+        ("Doha", "DOH"),
+        ("Madri", "MAD"),
+    ] {
+        assert_eq!(iata_of(dest), Some(expected), "IATA de {dest}");
+    }
+
+    // Fila já gravada com IATA errado: o seed reconcilia a linha 'pending'
+    // sem duplicar tópicos e sem reescrever linha já gerada.
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        seed_topic_queue(&pool).await.unwrap() as usize,
+        GLOBAL_DESTINATIONS.len()
+    );
+    let db::DbPool::Sqlite(p) = &pool else {
+        panic!("sqlite esperado");
+    };
+    sqlx::query("UPDATE topic_queue SET iata_code = 'SYD' WHERE destination = 'Melbourne'")
+        .execute(p)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE topic_queue SET iata_code = 'MAD', status = 'generated' \
+         WHERE destination = 'Marrakech'",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+
+    assert_eq!(seed_topic_queue(&pool).await.unwrap(), 0, "seed idempotente");
+    let mel: String =
+        sqlx::query_scalar("SELECT iata_code FROM topic_queue WHERE destination = 'Melbourne'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(mel, "MEL", "pendente reconciliado");
+    let rak: String =
+        sqlx::query_scalar("SELECT iata_code FROM topic_queue WHERE destination = 'Marrakech'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(rak, "MAD", "gerado nao e reescrito");
+}

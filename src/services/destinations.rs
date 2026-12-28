@@ -23,6 +23,11 @@ pub const REGION_ORDER: &[&str] = &[
 ];
 
 /// (topic, destination, country, region, is_international, iata_code)
+/// iata_code = aeroporto do próprio destino quando ele tem voo comercial
+/// (Melbourne=MEL, Marrakech=RAK, Cairo=CAI...); gateway próximo só quando
+/// o destino não tem aeroporto comercial (Kyoto=KIX, Kruger=JNB, Paraty=GIG).
+/// Todo código aqui precisa estar em VALID_IATA_CODES (worker/affiliates.js),
+/// senão o worker zera o iata_code e o botão de voos não hidrata {IATA}.
 pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
     // Brasil
     ("Roteiro completo em Bonito MS: flutuação e grutas", "Bonito", "Brasil", "brasil", false, "CGR"),
@@ -48,60 +53,60 @@ pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
     // Europa
     ("Roteiro em Lisboa: bairros, mirantes e bate-voltas", "Lisboa", "Portugal", "europa", true, "LIS"),
     ("Porto e Vale do Douro: vinícolas e centro histórico", "Porto", "Portugal", "europa", true, "OPO"),
-    ("Algarve em Portugal: melhores praias e falésias", "Algarve", "Portugal", "europa", true, "OPO"),
+    ("Algarve em Portugal: melhores praias e falésias", "Algarve", "Portugal", "europa", true, "FAO"),
     ("Madri na Espanha: museus, parques e tapas", "Madri", "Espanha", "europa", true, "MAD"),
     ("Barcelona em 4 dias: Gaudí, bairros e praia", "Barcelona", "Espanha", "europa", true, "BCN"),
-    ("Sevilha e Andaluzia: arquitetura e cultura", "Sevilha", "Espanha", "europa", true, "MAD"),
+    ("Sevilha e Andaluzia: arquitetura e cultura", "Sevilha", "Espanha", "europa", true, "SVQ"),
     ("Paris em 5 dias: bairros, museus e transporte", "Paris", "França", "europa", true, "CDG"),
     ("Roma em 4 dias: história, gastronomia e ingressos", "Roma", "Itália", "europa", true, "FCO"),
-    ("Florença e Toscana: arte, vilas e estradas", "Florença", "Itália", "europa", true, "FCO"),
-    ("Veneza em 2 dias: canais, ilhas e como economizar", "Veneza", "Itália", "europa", true, "MXP"),
+    ("Florença e Toscana: arte, vilas e estradas", "Florença", "Itália", "europa", true, "FLR"),
+    ("Veneza em 2 dias: canais, ilhas e como economizar", "Veneza", "Itália", "europa", true, "VCE"),
     ("Milão e Lago de Como: roteiro de arte e lagos", "Milão", "Itália", "europa", true, "MXP"),
     ("Londres em 5 dias: bairros, museus grátis e metrô", "Londres", "Reino Unido", "europa", true, "LHR"),
-    ("Edimburgo na Escócia: castelo, trilhas e pubs", "Edimburgo", "Reino Unido", "europa", true, "LHR"),
+    ("Edimburgo na Escócia: castelo, trilhas e pubs", "Edimburgo", "Reino Unido", "europa", true, "EDI"),
     ("Amsterdã em 3 dias: canais, bikes e museus", "Amsterdã", "Países Baixos", "europa", true, "AMS"),
-    ("Praga na República Tcheca: centro histórico e custos", "Praga", "República Tcheca", "europa", true, "FRA"),
-    ("Viena na Áustria: palácios, música e cafés", "Viena", "Áustria", "europa", true, "MUC"),
+    ("Praga na República Tcheca: centro histórico e custos", "Praga", "República Tcheca", "europa", true, "PRG"),
+    ("Viena na Áustria: palácios, música e cafés", "Viena", "Áustria", "europa", true, "VIE"),
     ("Munique e Baviera: castelos e bate-voltas", "Munique", "Alemanha", "europa", true, "MUC"),
-    ("Berlim em 4 dias: história, cultura e vida urbana", "Berlim", "Alemanha", "europa", true, "FRA"),
+    ("Berlim em 4 dias: história, cultura e vida urbana", "Berlim", "Alemanha", "europa", true, "BER"),
     ("Zurique e Alpes Suíços: trens panorâmicos e custos", "Zurique", "Suíça", "europa", true, "ZRH"),
     ("Atenas e ilhas gregas: como planejar o roteiro", "Atenas", "Grécia", "europa", true, "ATH"),
-    ("Santorini na Grécia: melhor época e como economizar", "Santorini", "Grécia", "europa", true, "ATH"),
+    ("Santorini na Grécia: melhor época e como economizar", "Santorini", "Grécia", "europa", true, "JTR"),
     ("Istambul na Turquia: Ásia e Europa no mesmo roteiro", "Istambul", "Turquia", "europa", true, "IST"),
-    ("Capadócia na Turquia: balões, vales e cavernas", "Capadócia", "Turquia", "europa", true, "IST"),
-    ("Dublin na Irlanda: cidade, falésias e bate-voltas", "Dublin", "Irlanda", "europa", true, "LHR"),
-    ("Dubrovnik na Croácia: muralhas e Mar Adriático", "Dubrovnik", "Croácia", "europa", true, "FCO"),
+    ("Capadócia na Turquia: balões, vales e cavernas", "Capadócia", "Turquia", "europa", true, "ASR"),
+    ("Dublin na Irlanda: cidade, falésias e bate-voltas", "Dublin", "Irlanda", "europa", true, "DUB"),
+    ("Dubrovnik na Croácia: muralhas e Mar Adriático", "Dubrovnik", "Croácia", "europa", true, "DBV"),
     // América do Sul
     ("Buenos Aires em 4 dias: bairros, tango e câmbio", "Buenos Aires", "Argentina", "america_sul", true, "EZE"),
     ("Bariloche na Argentina: inverno, lagos e trilhas", "Bariloche", "Argentina", "america_sul", true, "BRC"),
-    ("Mendoza na Argentina: vinícolas e Cordilheira", "Mendoza", "Argentina", "america_sul", true, "EZE"),
+    ("Mendoza na Argentina: vinícolas e Cordilheira", "Mendoza", "Argentina", "america_sul", true, "MDZ"),
     ("Santiago do Chile: bairros, vinícolas e neve", "Santiago", "Chile", "america_sul", true, "SCL"),
-    ("Deserto do Atacama no Chile: altitude e passeios", "San Pedro de Atacama", "Chile", "america_sul", true, "SCL"),
-    ("Patagônia Chilena: Torres del Paine e trilhas", "Torres del Paine", "Chile", "america_sul", true, "SCL"),
+    ("Deserto do Atacama no Chile: altitude e passeios", "San Pedro de Atacama", "Chile", "america_sul", true, "CJC"),
+    ("Patagônia Chilena: Torres del Paine e trilhas", "Torres del Paine", "Chile", "america_sul", true, "PUQ"),
     ("Montevidéu no Uruguai: rambla, mercados e vinícolas", "Montevidéu", "Uruguai", "america_sul", true, "MVD"),
     ("Colônia do Sacramento e Punta del Este: bate-volta", "Punta del Este", "Uruguai", "america_sul", true, "MVD"),
     ("Cusco e Machu Picchu no Peru: altitude e ingressos", "Cusco", "Peru", "america_sul", true, "CUZ"),
     ("Lima no Peru: gastronomia, Miraflores e centro", "Lima", "Peru", "america_sul", true, "LIM"),
     ("Bogotá na Colômbia: cultura, Monserrate e altitude", "Bogotá", "Colômbia", "america_sul", true, "BOG"),
     ("Cartagena na Colômbia: cidade murada e ilhas", "Cartagena", "Colômbia", "america_sul", true, "CTG"),
-    ("Medellín na Colômbia: bairros, inovação e bate-voltas", "Medellín", "Colômbia", "america_sul", true, "BOG"),
-    ("Salar de Uyuni na Bolívia: guia de travessia", "Uyuni", "Bolívia", "america_sul", true, "LIM"),
-    ("Quito e Galápagos no Equador: planejamento prático", "Quito", "Equador", "america_sul", true, "BOG"),
+    ("Medellín na Colômbia: bairros, inovação e bate-voltas", "Medellín", "Colômbia", "america_sul", true, "MDE"),
+    ("Salar de Uyuni na Bolívia: guia de travessia", "Uyuni", "Bolívia", "america_sul", true, "UYU"),
+    ("Quito e Galápagos no Equador: planejamento prático", "Quito", "Equador", "america_sul", true, "UIO"),
     // Ásia
     ("Tóquio no Japão: bairros, metrô e gastronomia", "Tóquio", "Japão", "asia", true, "HND"),
     ("Kyoto no Japão: templos, tradições e melhor época", "Kyoto", "Japão", "asia", true, "KIX"),
     ("Osaka no Japão: comida de rua e bate-voltas", "Osaka", "Japão", "asia", true, "KIX"),
     ("Seul na Coreia do Sul: palácios, cultura e transporte", "Seul", "Coreia do Sul", "asia", true, "ICN"),
     ("Bangkok na Tailândia: templos, mercados e custos", "Bangkok", "Tailândia", "asia", true, "BKK"),
-    ("Chiang Mai na Tailândia: cultura e natureza", "Chiang Mai", "Tailândia", "asia", true, "BKK"),
-    ("Ilhas Phi Phi e Krabi na Tailândia: roteiro prático", "Krabi", "Tailândia", "asia", true, "BKK"),
+    ("Chiang Mai na Tailândia: cultura e natureza", "Chiang Mai", "Tailândia", "asia", true, "CNX"),
+    ("Ilhas Phi Phi e Krabi na Tailândia: roteiro prático", "Krabi", "Tailândia", "asia", true, "KBV"),
     ("Singapura em 3 dias: atrações, metrô e gastronomia", "Singapura", "Singapura", "asia", true, "SIN"),
-    ("Bali na Indonésia: Ubud, praias e templos", "Bali", "Indonésia", "asia", true, "SIN"),
+    ("Bali na Indonésia: Ubud, praias e templos", "Bali", "Indonésia", "asia", true, "DPS"),
     ("Dubai nos Emirados Árabes: deserto, bairros e custos", "Dubai", "Emirados Árabes", "asia", true, "DXB"),
     ("Doha no Catar: escala longa, museus e souq", "Doha", "Catar", "asia", true, "DOH"),
-    ("Hanói e Baía de Ha Long no Vietnã: guia prático", "Hanói", "Vietnã", "asia", true, "BKK"),
-    ("Siem Reap e Angkor Wat no Camboja: ingressos e dicas", "Siem Reap", "Camboja", "asia", true, "BKK"),
-    ("Petra e Wadi Rum na Jordânia: roteiro pelo deserto", "Petra", "Jordânia", "asia", true, "DOH"),
+    ("Hanói e Baía de Ha Long no Vietnã: guia prático", "Hanói", "Vietnã", "asia", true, "HAN"),
+    ("Siem Reap e Angkor Wat no Camboja: ingressos e dicas", "Siem Reap", "Camboja", "asia", true, "SAI"),
+    ("Petra e Wadi Rum na Jordânia: roteiro pelo deserto", "Petra", "Jordânia", "asia", true, "AMM"),
     // América do Norte
     ("Nova York em 5 dias: bairros, metrô e economia", "Nova York", "Estados Unidos", "america_norte", true, "JFK"),
     ("Miami na Flórida: praias, bairros e compras", "Miami", "Estados Unidos", "america_norte", true, "MIA"),
@@ -110,7 +115,7 @@ pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
     ("São Francisco na Califórnia: bairros e pontes", "São Francisco", "Estados Unidos", "america_norte", true, "SFO"),
     ("Las Vegas e Grand Canyon: roteiro e bate-voltas", "Las Vegas", "Estados Unidos", "america_norte", true, "LAS"),
     ("Toronto no Canadá: bairros, lagos e Cataratas", "Toronto", "Canadá", "america_norte", true, "YYZ"),
-    ("Vancouver e Banff no Canadá: natureza e montanhas", "Vancouver", "Canadá", "america_norte", true, "YYZ"),
+    ("Vancouver e Banff no Canadá: natureza e montanhas", "Vancouver", "Canadá", "america_norte", true, "YVR"),
     ("Cidade do México: bairros, museus e gastronomia", "Cidade do México", "México", "america_norte", true, "MEX"),
     ("Cancún e Riviera Maya: praias, cenotes e ruínas", "Cancún", "México", "america_norte", true, "CUN"),
     ("Punta Cana na República Dominicana: praias e dicas", "Punta Cana", "República Dominicana", "america_norte", true, "PUJ"),
@@ -118,18 +123,18 @@ pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
     // África
     ("Cidade do Cabo na África do Sul: Table Mountain e vinícolas", "Cidade do Cabo", "África do Sul", "africa", true, "CPT"),
     ("Johanesburgo e Parque Kruger: guia de safári", "Kruger", "África do Sul", "africa", true, "JNB"),
-    ("Marrakech no Marrocos: medina, souks e deserto", "Marrakech", "Marrocos", "africa", true, "MAD"),
-    ("Cairo e Pirâmides de Gizé no Egito: roteiro prático", "Cairo", "Egito", "africa", true, "DOH"),
-    ("Luxor e Vale dos Reis no Egito: templos e Nilo", "Luxor", "Egito", "africa", true, "DOH"),
-    ("Zanzibar na Tanzânia: praias e Stone Town", "Zanzibar", "Tanzânia", "africa", true, "DOH"),
-    ("Ilhas Maurício: praias, lagos e melhor época", "Ilhas Maurício", "Maurício", "africa", true, "DXB"),
-    ("Nairóbi e safári no Quênia: planejamento básico", "Nairóbi", "Quênia", "africa", true, "DOH"),
+    ("Marrakech no Marrocos: medina, souks e deserto", "Marrakech", "Marrocos", "africa", true, "RAK"),
+    ("Cairo e Pirâmides de Gizé no Egito: roteiro prático", "Cairo", "Egito", "africa", true, "CAI"),
+    ("Luxor e Vale dos Reis no Egito: templos e Nilo", "Luxor", "Egito", "africa", true, "LXR"),
+    ("Zanzibar na Tanzânia: praias e Stone Town", "Zanzibar", "Tanzânia", "africa", true, "ZNZ"),
+    ("Ilhas Maurício: praias, lagos e melhor época", "Ilhas Maurício", "Maurício", "africa", true, "MRU"),
+    ("Nairóbi e safári no Quênia: planejamento básico", "Nairóbi", "Quênia", "africa", true, "NBO"),
     // Oceania
     ("Sydney na Austrália: ópera, praias e Blue Mountains", "Sydney", "Austrália", "oceania", true, "SYD"),
-    ("Melbourne na Austrália: cultura, cafés e Great Ocean Road", "Melbourne", "Austrália", "oceania", true, "SYD"),
-    ("Auckland na Nova Zelândia: ilhas e ponto de partida", "Auckland", "Nova Zelândia", "oceania", true, "SYD"),
-    ("Queenstown na Nova Zelândia: aventura e fiordes", "Queenstown", "Nova Zelândia", "oceania", true, "SYD"),
-    ("Gold Coast e Grande Barreira de Corais na Austrália", "Gold Coast", "Austrália", "oceania", true, "SYD"),
+    ("Melbourne na Austrália: cultura, cafés e Great Ocean Road", "Melbourne", "Austrália", "oceania", true, "MEL"),
+    ("Auckland na Nova Zelândia: ilhas e ponto de partida", "Auckland", "Nova Zelândia", "oceania", true, "AKL"),
+    ("Queenstown na Nova Zelândia: aventura e fiordes", "Queenstown", "Nova Zelândia", "oceania", true, "ZQN"),
+    ("Gold Coast e Grande Barreira de Corais na Austrália", "Gold Coast", "Austrália", "oceania", true, "OOL"),
 ];
 
 pub fn canonical_topic_key(text: &str) -> String {
@@ -159,7 +164,43 @@ pub async fn seed_topic_queue(pool: &DbPool) -> Result<u64, sqlx::Error> {
     for &(topic, destination, country, region, is_intl, iata) in GLOBAL_DESTINATIONS {
         let topic: String = topic.chars().take(200).collect();
         let key = canonical_topic_key(&format!("{destination} {country}"));
-        if key.is_empty() || !seen.insert(key.clone()) {
+        if key.is_empty() {
+            continue;
+        }
+        if !seen.insert(key.clone()) {
+            // Reconcilia a fila já gravada: corrigir o IATA/is_international
+            // nesta tabela só vale para tópicos novos se a linha pendente
+            // antiga (ex.: Melbourne=SYD, Marrakech=MAD) não for atualizada.
+            // Só 'pending' — gerado/processando não é reescrito.
+            match pool {
+                DbPool::Sqlite(p) => {
+                    sqlx::query(
+                        "UPDATE topic_queue SET iata_code = ?, is_international = ? \
+                         WHERE canonical_key = ? AND status = 'pending' \
+                         AND (iata_code IS NULL OR iata_code <> ? OR is_international <> ?)",
+                    )
+                    .bind(iata)
+                    .bind(is_intl)
+                    .bind(&key)
+                    .bind(iata)
+                    .bind(is_intl)
+                    .execute(p)
+                    .await?;
+                }
+                DbPool::Postgres(p) => {
+                    sqlx::query(
+                        "UPDATE topic_queue SET iata_code = $1, is_international = $2 \
+                         WHERE canonical_key = $3 AND status = 'pending' \
+                         AND (iata_code IS DISTINCT FROM $1 OR is_international IS DISTINCT FROM $2)",
+                    )
+                    .persistent(false)
+                    .bind(iata)
+                    .bind(is_intl)
+                    .bind(&key)
+                    .execute(p)
+                    .await?;
+                }
+            }
             continue;
         }
         match pool {
