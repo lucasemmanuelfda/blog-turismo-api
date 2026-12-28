@@ -317,6 +317,8 @@ async function run() {
   check("post sem aviasales", !post.includes("aviasales.com"));
   check("post sem seguros promo", !post.includes("segurospromo.com.br") && !post.includes("Cotar Seguro com Desconto"));
   check("post leia tambem", post.includes('aria-label="Leia também"') && post.includes("Segunda Rota") && post.includes("/post/segundo-rota/"));
+  check("seo leia tambem 3 cards", (post.match(/Ler artigo completo<\/a>/g) || []).length === 3 && post.includes("/post/terceiro-rota/") && post.includes("/post/quarto-rota/") && !post.includes("/post/quinto-rota/"));
+  check("seo pool relacionados limit36", fetchedApiUrls.some((x) => x.includes("limit=36")));
   check("post sem badge de tag", !post.includes('href="/tag/gramado/'));
 
   // bloco de afiliados: programas bloqueados nunca aparecem mesmo se TRAVEL_AFFILIATES.booking estiver preenchido
@@ -662,7 +664,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v14:")) {
+    if (k.startsWith("kv:v15:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));
@@ -833,6 +835,34 @@ async function run() {
   const nfAuditRes = await worker.fetch(new Request(SITE + "/post/nao-existe/"), {}, {});
   check("audit API 404 continua 404", nfAuditRes.status === 404);
   globalThis.fetch = origFetchAudit;
+
+  // ===== SEO: "Leia também" ranqueia por tag + boost Tier A e retenta 500 =====
+  const origFetchSeo = globalThis.fetch;
+  let seoPoolCalls = 0;
+  globalThis.fetch = async (input) => {
+    const u2 = String(input);
+    if (u2.includes("/posts/guia-japao-seo")) {
+      return jsonResponse({ ...fakePost(), id: 201, slug: "guia-japao-seo", title: "Guia Japão SEO", tags: ["Japão", "viagem"], related_post: null });
+    }
+    if (u2.includes("/posts?status=published")) {
+      seoPoolCalls++;
+      if (seoPoolCalls === 1) return jsonResponse({ detail: "Erro interno" }, 500); // 500 intermitente da API
+      const cand = (id, slug, title, tags) => ({ ...fakePost(), id, slug, title, tags, related_post: null });
+      return jsonResponse([
+        cand(202, "recente-sem-relacao", "Recente Sem Relação", ["ubatuba"]),
+        cand(203, "kyoto-japao-templos-tradicoes-e-a-melhor-epoca", "Kyoto Tier A", ["kyoto", "japão", "viagem"]),
+        cand(204, "roteiro-de-3-dias-em-lisboa-bairros-mirantes-e-batevoltas", "Lisboa Tier A", ["lisboa", "roteiro"]),
+        cand(205, "outro-sem-relacao", "Outro Sem Relação", ["manaus"]),
+      ]);
+    }
+    return jsonResponse({ error: "not found" }, 404);
+  };
+  const seoHtml = await (await worker.fetch(new Request(SITE + "/post/guia-japao-seo/"), {}, {})).text();
+  globalThis.fetch = origFetchSeo;
+  const seoRel = seoHtml.slice(seoHtml.indexOf('aria-label="Leia também"'));
+  check("seo retry 500 da API", seoPoolCalls >= 2);
+  check("seo leia tambem tier-a primeiro", seoRel.indexOf("Kyoto Tier A") !== -1 && seoRel.indexOf("Kyoto Tier A") < seoRel.indexOf("Lisboa Tier A") && seoRel.indexOf("Lisboa Tier A") < seoRel.indexOf("Recente Sem Relação"));
+  check("seo leia tambem corta em 3", !seoRel.includes("Outro Sem Relação"));
 
   // ===== Item 10: /post/sem-titulo/ = 410 Gone e fora do sitemap =====
   fetchedApiUrls.length = 0;
