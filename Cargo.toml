@@ -13,7 +13,7 @@ dotenvy = "0.15"
 futures = "0.3"
 # 10.x exige escolher o backend crypto (9.x usava ring embutido);
 # rust_crypto = Rust puro, sem build C (aws_lc_rs) no Render/distroless.
-jsonwebtoken = { version = "10.3.0", features = ["rust_crypto"] }
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
 pulldown-cmark = "0.12"
 quick-xml = "0.41"
 regex = "1"
