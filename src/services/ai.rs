@@ -1037,6 +1037,8 @@ Responda apenas JSON: {{\"score\": 0-100, \"issues\": [\"...\"]}}.\n\n{excerpt}"
                     }
                 }
                 Err(e) => {
+                    // without_url: a URL do provedor nunca vai para log/erro.
+                    let e = e.without_url();
                     last_err = format!("Falha de conexão ({}): {e}", cfg.name);
                     tracing::warn!(provider = cfg.name, attempt = attempt + 1, error = %e, "Erro de rede IA");
                     if attempt == attempts - 1 {
