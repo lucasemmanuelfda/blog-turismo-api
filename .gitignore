@@ -16,5 +16,6 @@ PageSpeed Insights_files/
 
 .dev.vars
 .env.*
+!.env.example
 *.pem
 *.key
