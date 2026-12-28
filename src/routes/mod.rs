@@ -5,10 +5,13 @@ pub mod images;
 pub mod posts;
 
 use axum::{
+    extract::Request,
     http::{
-        header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
-        HeaderValue, Method,
+        header::{self, ACCEPT, AUTHORIZATION, CONTENT_TYPE},
+        HeaderName, HeaderValue, Method,
     },
+    middleware::{self, Next},
+    response::Response,
     routing::{get, post},
     Router,
 };
@@ -18,6 +21,45 @@ use tower_http::{
 };
 
 use crate::state::AppState;
+
+/// Security headers for a JSON-only API (no HTML is served here; the
+/// only non-JSON route, `/images/ai/*`, sets its own CSP/cache and
+/// those are preserved because we only fill in absent headers).
+///
+/// `Cache-Control: no-store` everywhere else: admin/health must never
+/// be stored, and public reads can go stale the moment a post is
+/// published/edited — the Worker's KV is the real cache layer, so
+/// the origin API does not need intermediary/browser caching.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let defaults: [(HeaderName, &str); 7] = [
+        (
+            header::STRICT_TRANSPORT_SECURITY,
+            "max-age=31536000; includeSubDomains",
+        ),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (
+            HeaderName::from_static("permissions-policy"),
+            "accelerometer=(), autoplay=(), camera=(), encrypted-media=(), \
+             fullscreen=(), geolocation=(), gyroscope=(), magnetometer=(), \
+             microphone=(), midi=(), payment=(), usb=()",
+        ),
+        (header::CACHE_CONTROL, "no-store"),
+    ];
+    for (name, value) in defaults {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
+    response
+}
 
 pub fn build_router(state: AppState) -> Router {
     let origins: Vec<HeaderValue> = state
@@ -86,5 +128,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/generate/daily", post(generate::generate_daily))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
+        // Outermost layer: also covers CORS preflight and 404s.
+        .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
