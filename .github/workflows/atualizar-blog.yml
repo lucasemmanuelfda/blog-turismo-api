@@ -132,8 +132,11 @@ jobs:
           # de posts (id/slug/title) conta como ok. A API pode responder 200
           # com [] quando todos os temas são pulados/falham — isso também
           # derruba o workflow em vez de passar verde sem gerar nada.
+          # Timeout de 240s igual à janela hourly: gerar 1 artigo (IA +
+          # imagens) já levou 131s em 28/12/2026 e estourou os 120s
+          # antigos (HTTP 000, issue #28), perdendo a geração do dia.
           for n in 1 2; do
-            code=$(curl -sS --connect-timeout 10 --max-time 120 --proto-redir =https \
+            code=$(curl -sS --connect-timeout 10 --max-time 240 --proto-redir =https \
               -o "/tmp/gen-$n.json" -w "%{http_code}" -X POST "$API_URL/generate/daily?count=1&publish=true" \
               -H "Authorization: Bearer $ADMIN_KEY" \
               -H "Content-Type: application/json" || true)
