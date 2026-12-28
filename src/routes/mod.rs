@@ -5,12 +5,15 @@ pub mod images;
 pub mod posts;
 
 use axum::{
-    http::{HeaderValue, Method},
+    http::{
+        header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
+        HeaderValue, Method,
+    },
     routing::{get, post},
     Router,
 };
 use tower_http::{
-    cors::{AllowHeaders, AllowOrigin, CorsLayer},
+    cors::{AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
 
@@ -24,9 +27,11 @@ pub fn build_router(state: AppState) -> Router {
         .filter_map(|o| HeaderValue::from_str(&o).ok())
         .collect();
 
+    // No cookies anywhere: admin auth is a Bearer header, so CORS
+    // credentials stay off and only the headers the API actually
+    // uses are allowed (no mirroring arbitrary requested headers).
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
-        .allow_credentials(true)
         .allow_methods([
             Method::GET,
             Method::HEAD,
@@ -36,7 +41,7 @@ pub fn build_router(state: AppState) -> Router {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers(AllowHeaders::mirror_request());
+        .allow_headers([AUTHORIZATION, CONTENT_TYPE, ACCEPT]);
 
     Router::new()
         .route("/", get(health::root).head(health::root))
