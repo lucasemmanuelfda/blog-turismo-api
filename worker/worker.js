@@ -2079,6 +2079,13 @@ export default {
     const origin = (env && env.CUSTOM_DOMAIN) ? `https://${env.CUSTOM_DOMAIN}` : url.origin;
     const method = (request.method || "GET").toUpperCase();
 
+    // HTTP puro não serve conteúdo: redireciona pra HTTPS (auditoria infra 28/12;
+    // HSTS sozinho não cobre a primeira visita sem TLS).
+    if (url.protocol === "http:") {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), method === "GET" || method === "HEAD" ? 301 : 308);
+    }
+
     // 410 antes do cache edge/KV: uma cópia antiga (200) do post removido
     // não pode voltar a ser servida pelo fallback stale.
     if (isGonePostPath(path)) return goneResponse();
