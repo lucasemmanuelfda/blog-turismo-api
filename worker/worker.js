@@ -1691,7 +1691,7 @@ async function postPage(request, origin, slug, env = {}) {
 
 async function searchPage(request, origin, env = {}) {
   const reqUrl = new URL(request.url);
-  const q = String(reqUrl.searchParams.get("q") || "").trim();
+  const q = String(reqUrl.searchParams.get("q") || "").trim().slice(0, 200);
   let results = [];
   if (q) {
     try {
