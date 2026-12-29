@@ -41,6 +41,16 @@ const POST_CACHE = { "Cache-Control": "public, max-age=3600, s-maxage=3600, stal
 
 const cspList = (extra) => ["'self'", ...extra.filter(Boolean)].join(" ");
 
+// JSON.stringify nao escapa "<": um valor com "</script>" fecharia o script
+// inline e injetaria HTML na pagina. Escapar <>& como \uXXXX mantem o valor
+// identico ao ser lido pelo JS/JSON, mas nunca fecha a tag (CodeQL 17-19).
+function jsonForScript(value) {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+}
+
 // Cloudflare Web Analytics (sem cookies). Preencha o token do painel ou env para ativar.
 const CF_BEACON_TOKEN = "";
 
@@ -49,7 +59,7 @@ const CF_BEACON_TOKEN = "";
 // primeiro clique relevante do visitante (sem carregar para crawlers ou sem consentimento).
 const DRIVE_SRC = "https://emrld.ltd/NTc0Nzcw.js?t=574770";
 function makeDriveInline(src) {
-  return `(function(){var ck="tp-consent",u=${JSON.stringify(src)};function l(){if(window.__driveLoaded||document.querySelector('script[data-tp-drive="1"]'))return;window.__driveLoaded=1;var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.dataset.tpDrive="1";s.src=u;document.head.appendChild(s)}try{if(localStorage.getItem(ck)==="granted"){l();return}}catch(e){}window.addEventListener("tp:consent-granted",l,{once:true})})();`;
+  return `(function(){var ck="tp-consent",u=${jsonForScript(src)};function l(){if(window.__driveLoaded||document.querySelector('script[data-tp-drive="1"]'))return;window.__driveLoaded=1;var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.dataset.tpDrive="1";s.src=u;document.head.appendChild(s)}try{if(localStorage.getItem(ck)==="granted"){l();return}}catch(e){}window.addEventListener("tp:consent-granted",l,{once:true})})();`;
 }
 export const DRIVE_INLINE = makeDriveInline(DRIVE_SRC);
 export const DRIVE_HASH = "sha256-/KLQ4ADEhE4+cIfl5TaiZnnkj4Z/ktQIRW28vtMuaeY=";
@@ -221,8 +231,11 @@ function goneResponse() {
     }),
   });
 }
+const HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
 function unescapeHtml(s) {
-  return String(s || "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  // Uma passada so: "&amp;lt;" vira "&lt;" (texto literal), nao "<".
+  // Em cadeia, o "&" gerado pelo primeiro replace era reprocessado (duplo unescape).
+  return String(s || "").replace(/&(amp|lt|gt|quot|#39);/g, (m, e) => HTML_ENTITIES[e]);
 }
 
 // Google só aceita lastmod em YYYY-MM-DD (ou datetime W3C com fuso).
@@ -886,7 +899,7 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 </div>`;
 
   const gaLoader = gaEnabled
-    ? `var gid=${JSON.stringify(gaId)};function loadGa(){try{window["ga-disable-"+gid]=false}catch(e){}if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true,send_page_view:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
+    ? `var gid=${jsonForScript(gaId)};function loadGa(){try{window["ga-disable-"+gid]=false}catch(e){}if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true,send_page_view:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
     : `var gid="";function loadGa(){}`;
 
   const readyHelper = `function ready(fn){if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",fn,{once:true})}else{fn()}}`;
@@ -899,7 +912,7 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 
   const uxInit = `ready(function(){var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}});`;
 
-  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug})});`;
+  const trackInit = `var pSlug=${jsonForScript(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug})});`;
 
   const runtimeScript = `(function(){${readyHelper}${trackInit}${consentInit}${wlInit}${uxInit}})();`;
   return { headTags, bodyHtml, runtimeScript };
@@ -1070,10 +1083,10 @@ function postJsonLd(a, origin = SITE_ORIGIN) {
     graph.push(faqLd);
   }
 
-  return JSON.stringify({
+  return jsonForScript({
     "@context": "https://schema.org",
     "@graph": graph,
-  }).replace(/</g, "\\u003c");
+  });
 }
 
 // ---------- Acesso à API ----------
@@ -2150,7 +2163,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v17";
+    const CACHE_VERSION = "v18";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||

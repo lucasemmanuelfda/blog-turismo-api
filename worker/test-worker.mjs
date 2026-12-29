@@ -681,7 +681,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v17:")) {
+    if (k.startsWith("kv:v18:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));
@@ -899,6 +899,24 @@ async function run() {
   } finally {
     posts.pop();
   }
+
+  // ===== CodeQL 16-19: script inline nao fecha com valor malicioso; unescape 1 passada =====
+  const origFetchXss = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes("/posts/xss-slug")) {
+      return jsonResponse({ ...fakePost(), id: 301, slug: "xss-slug", title: "Titulo </script><script>alert(2)</script>", content: "Veja [site](https://exemplo.com/?a=&lt;b) agora." });
+    }
+    return origFetchXss(input, init);
+  };
+  const xssRes = await worker.fetch(new Request(SITE + "/post/xss-slug/"), { GA4_MEASUREMENT_ID: "G-X</script><script>alert(3)</script>", TRAVELPAYOUTS_DRIVE_SRC: "https://exemplo.com/d.js?a=</script>" }, {});
+  const xssHtml = await xssRes.text();
+  globalThis.fetch = origFetchXss;
+  check("codeql pagina xss renderiza 200", xssRes.status === 200 && xssHtml.includes("pSlug"));
+  check("codeql pSlug presente", xssHtml.includes('var pSlug="xss-slug"'));
+  check("codeql titulo json-ld nao fecha script", !xssHtml.includes("alert(2)</script>"));
+  check("codeql ga4 id nao fecha script", !xssHtml.includes("alert(3)</script>"));
+  check("codeql drive src nao fecha script", !xssHtml.includes("a=</script>") && xssHtml.includes("a=\\u003c/script\\u003e"));
+  check("codeql unescape sem duplo decode", xssHtml.includes('href="https://exemplo.com/?a=&amp;lt;b"') && !xssHtml.includes('href="https://exemplo.com/?a=&lt;b"'));
 
   process.exit(failures ? 1 : 0);
 }
