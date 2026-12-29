@@ -59,6 +59,14 @@ export const DRIVE_HASH = "sha256-/KLQ4ADEhE4+cIfl5TaiZnnkj4Z/ktQIRW28vtMuaeY=";
 export const THEME_INLINE = `(function(){var k="tp-tema",r=document.documentElement;try{var s=localStorage.getItem(k);if(s)r.dataset.theme=s}catch(e){}function u(){var b=document.getElementById("tema");if(!b)return;var d=r.dataset.theme==="dark"||(!r.dataset.theme&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);b.textContent=d?"Modo claro":"Modo escuro";b.onclick=function(){var n=d?"light":"dark";r.dataset.theme=n;try{localStorage.setItem(k,n)}catch(e){}u()}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",u)}else{u()}})();`;
 export const THEME_HASH = "sha256-aejoEmEiApCSMeJkvrNkMjycpRAGfEps4xH4XThsfQM=";
 
+// Impact (impact.com): snippet oficial colado pelo dono em 29/12/2026, no <head>
+// de todas as páginas (verificação "Add Website" procura na homepage;
+// transformLinks precisa rodar onde estão os links de parceiros).
+// Inline com hash no CSP, igual Drive/tema; só utt.impactcdn.com liberado.
+export const IMPACT_INLINE = `(function(i,m,p,a,c,t){c.ire_o=p;c[p]=c[p]||function(){(c[p].a=c[p].a||[]).push(arguments)};t=a.createElement(m);var z=a.getElementsByTagName(m)[0];t.async=1;t.src=i;z.parentNode.insertBefore(t,z)})('https://utt.impactcdn.com/P-A8540673-969e-4e0b-bb43-5b0ea9f87f241.js','script','impactStat',document,window);impactStat('transformLinks');impactStat('trackImpression');`;
+export const IMPACT_HASH = "sha256-sUSUs1hT78CyAWiG40jKFjQ2Me5urHEAu3IfeOFPq1g=";
+export const IMPACT_ORIGIN = "https://utt.impactcdn.com";
+
 function getDriveSrc(env) {
   const custom = String(env?.TRAVELPAYOUTS_DRIVE_SRC || "").trim();
   return custom.startsWith("https://") ? custom : DRIVE_SRC;
@@ -106,6 +114,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
 
   const scriptSrc = cspList([
     driveOrigin,
+    IMPACT_ORIGIN,
     provider === "cf" && cfToken && "https://static.cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
     provider === "ga4" && gaId && "https://www.googletagmanager.com",
@@ -114,6 +123,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
   const connectSrc = cspList([
     driveOrigin,
     driveOrigin && "https://www.travelpayouts.com",
+    `${IMPACT_ORIGIN} https://*.impactcdn.com`,
     wlOrigin,
     provider === "cf" && cfToken && "https://cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
@@ -134,6 +144,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
 const CSP = buildStaticCsp({}, [
   DRIVE_INLINE && `'${DRIVE_HASH}'`,
   THEME_INLINE && `'${THEME_HASH}'`,
+  IMPACT_INLINE && `'${IMPACT_HASH}'`,
 ]);
 
 const SECURITY_HEADERS = {
@@ -823,6 +834,7 @@ ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
 <meta name="twitter:image" content="${esc(ogImage)}">` : `<meta name="twitter:card" content="summary_large_image">`}
 ${t.jsonld ? `<script type="application/ld+json">${t.jsonld}</script>` : ""}
 <link rel="stylesheet" href="/assets/site-v14.css">
+${t.impactInline ? `<script type="text/javascript">${t.impactInline}</script>` : ""}
 ${t.driveInline ? `<script>${t.driveInline}</script>` : ""}
 ${t.themeInline ? `<script>${t.themeInline}</script>` : ""}
 ${t.analyticsHead || ""}
@@ -896,14 +908,16 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 async function renderHtmlResponse(t, env = {}, extraHeaders = {}, status = 200) {
   const driveInline = getDriveInline(env);
   const themeInline = THEME_INLINE;
+  const impactInline = IMPACT_INLINE;
   const analytics = buildAnalyticsConfig(env, t.post?.slug || "");
-  const inlineScripts = [driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
+  const inlineScripts = [impactInline, driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
   const gscToken = env?.GOOGLE_SITE_VERIFICATION !== undefined
     ? String(env.GOOGLE_SITE_VERIFICATION).trim()
     : GOOGLE_SITE_VERIFICATION;
   const html = page({
     ...t,
     gscToken,
+    impactInline,
     driveInline,
     themeInline,
     analyticsHead: analytics.headTags,
@@ -1317,7 +1331,7 @@ function privacidadePage(origin, env = {}) {
 <p>Esta política explica como o Blog Turismo trata informações dos visitantes, em linha com a Lei Geral de Proteção de Dados (LGPD).</p>
 <h2>Cookies</h2>
 <p>Este site não usa cookies próprios de rastreamento nem de publicidade por padrão, e não identifica visitantes.</p>
-<p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
+<p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Também carregamos o script da Impact (impact.com), que transforma links de parceiros e registra impressões para atribuição de comissão, podendo gravar cookies de atribuição. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
 <h2>Análises e consentimento (LGPD)</h2>
 <p>Por padrão, podemos usar estatísticas agregadas e sem cookies (Cloudflare Web Analytics ou Plausible). Tanto o script da Travelpayouts quanto análises opcionais com cookies (como GA4) aguardam o aceite explícito no aviso de privacidade antes do carregamento.</p>
 <p><button type="button" class="btn btn-sm btn-outline-primary" data-open-consent="1">Gerenciar cookies</button></p>
@@ -2136,7 +2150,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v16";
+    const CACHE_VERSION = "v17";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||
