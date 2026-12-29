@@ -230,8 +230,9 @@ async function run() {
   check("csp connect drive", homeCsp.includes("connect-src 'self' https://emrld.ltd"));
   check("csp sem widget tpemd", !homeCsp.includes("https://tpemd.com"));
   check("csp tema hash", homeCsp.includes(`'${THEME_HASH}'`));
-  check("csp permite impact script", homeCsp.includes("https://utt.impactcdn.com"));
-  check("csp connect impact", homeCsp.includes("https://*.impactcdn.com"));
+  const cspTokens = (directive) => (homeCsp.split(";").map((d) => d.trim()).find((d) => d.startsWith(directive + " ")) || "").split(/\s+/);
+  check("csp permite impact script", cspTokens("script-src").includes("https://utt.impactcdn.com"));
+  check("csp connect impact", cspTokens("connect-src").includes("https://utt.impactcdn.com") && cspTokens("connect-src").includes("https://*.impactcdn.com"));
   check("csp impact hash", homeCsp.includes(`'${IMPACT_HASH}'`));
   check("csp sem unsafe-inline script", !/script-src[^;]*'unsafe-inline'/.test(homeCsp));
   check("home botao tema", home.includes('<button id="tema"'));
