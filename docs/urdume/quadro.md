@@ -1,0 +1,48 @@
+# Quadro de trabalho
+
+Kanban simples do repo: **A fazer → Fazendo → Feito**. Só conteúdo
+técnico neutro (repo público). Card só fecha com prova ao vivo
+(painel ok, home/sitemap 200, CI verde). Fluxo completo em
+[README.md](README.md).
+
+## A fazer
+
+- [ ] Triar os alertas CodeQL restantes (17 abertos; maioria parece
+  ruído em código de teste) — fechar com justificativa ou corrigir.
+- [ ] Confirmar logs sem erro 500 após a troca de porta da
+  `DATABASE_URL`; confirmado, exigir SSL obrigatório no banco (Supabase).
+- [ ] Lotes de imagens antigas erradas nos posts: trocar por imagem
+  correta com crédito, licença e texto alternativo em pt-BR.
+- [ ] Preencher `structured_meta` a partir do conteúdo já publicado.
+- [ ] Avaliar os PRs do Dependabot #15, #16 e #18, um por vez
+  (#16, sqlx, fecha a CVE-2023-49092 do `rsa`).
+
+## Bloqueado 🔒
+
+Itens aguardando token ou decisão do dono (detalhe fora do repo):
+
+- [ ] Domínio próprio do site.
+- [ ] Posts de temas repetidos (fundir ou pausar).
+- [ ] Consentimento de cookies × scripts de afiliados.
+- [ ] Rate limiting na API.
+- [ ] Proteger a branch `main`.
+- [ ] Backup/PITR do banco.
+
+## Não fazer
+
+- Ativar programa de afiliado de hotel enquanto estiver bloqueado na
+  rede de afiliados.
+- Inventar link, preço, avaliação ou qualquer dado não verificado.
+
+## Feito
+
+- [x] #43 — escapa valores em script inline e unescape em uma passada
+  (alertas CodeQL 16–19).
+- [x] #42 — script de tracking da Impact instalado no head.
+- [x] #41 — cache v16 refletindo a ativação de afiliados.
+- [x] #40 — códigos IATA de 35 destinos corrigidos; whitelist do worker
+  ampliada.
+- [x] #39 — "Leia também" ranqueado por tag + retry em erro 500.
+- [x] Adoção do SDD (método Urdume adaptado): esta pasta, template de
+  PR e skills `urdume-*` — spec em
+  [specs/0001-adocao-urdume.md](specs/0001-adocao-urdume.md).
