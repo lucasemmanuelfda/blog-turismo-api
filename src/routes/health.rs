@@ -79,7 +79,7 @@ pub async fn health_blog(State(state): State<AppState>) -> Result<Json<Value>, A
 
     let pending = fila.get("pending").copied().unwrap_or(0)
         + fila.get("processing").copied().unwrap_or(0);
-    let drafts = posts.get("draft").copied().unwrap_or(0);
+    let drafts = crud::count_never_published_drafts(&state.db).await?;
     let last_generation_failed = ultima_geracao.get("ok").and_then(Value::as_bool) == Some(false);
     let stale_last_post = matches!(
         ultimo,

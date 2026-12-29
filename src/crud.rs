@@ -1377,6 +1377,29 @@ pub async fn count_posts_by_status(pool: &DbPool) -> Result<HashMap<String, i64>
     Ok(rows.into_iter().collect())
 }
 
+/// Drafts que nunca foram publicados (falha de geracao). Post arquivado
+/// (draft com published_at, ex.: redundante removido com 301) nao conta:
+/// nao e problema de saude do blog.
+pub async fn count_never_published_drafts(pool: &DbPool) -> Result<i64, sqlx::Error> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM posts WHERE status = 'draft' AND published_at IS NULL",
+            )
+            .fetch_one(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM posts WHERE status = 'draft' AND published_at IS NULL",
+            )
+            .persistent(false)
+            .fetch_one(p)
+            .await
+        }
+    }
+}
+
 pub async fn count_queue_by_status(pool: &DbPool) -> Result<HashMap<String, i64>, sqlx::Error> {
     let rows: Vec<(String, i64)> = match pool {
         DbPool::Sqlite(p) => {

@@ -1311,6 +1311,9 @@ async fn archived_redundant_post_survives_cleanup_and_is_never_related() {
             .unwrap();
     }
 
+    // Painel: arquivado nao conta como rascunho problematico.
+    assert_eq!(crud::count_never_published_drafts(&state.db).await.unwrap(), 1);
+
     // Cleanup apaga so o rascunho que nunca foi publicado.
     let removed = crud::cleanup_stale_drafts(&state.db, 30).await.unwrap();
     assert_eq!(removed, 1);
