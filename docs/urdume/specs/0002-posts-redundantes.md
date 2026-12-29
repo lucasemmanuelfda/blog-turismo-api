@@ -69,16 +69,16 @@ inteiros; Ubatuba mantém 2).
 
 ## Critérios de aceite (verificáveis)
 
-- [ ] Backup prévio com contagem/checksum e caminho de restauração.
-- [ ] Nenhum post protegido removido; nenhum keeper removido; destinos
+- [x] Backup prévio com contagem/checksum e caminho de restauração.
+- [x] Nenhum post protegido removido; nenhum keeper removido; destinos
       dos redirects publicados; sem `old_slug` duplicado.
-- [ ] Todo slug removido responde 301 para o keeper; keeper responde 200.
-- [ ] Publicados: 214 − 115 = 99 no painel `/health/blog`.
-- [ ] Sitemap 200 sem os slugs removidos; home 200; busca/listagem sem
+- [x] Todo slug removido responde 301 para o keeper; keeper responde 200.
+- [x] Publicados: 214 − 115 = 99 no painel `/health/blog`.
+- [x] Sitemap 200 sem os slugs removidos; home 200; busca/listagem sem
       removidos; links internos amostrados sem apontar para slug
       removido (ou só via redirect).
-- [ ] CI verde, incluindo o teste novo de cleanup/relacionados.
-- [ ] Nenhum segredo/valor/meta interna em spec, PR ou log.
+- [x] CI verde, incluindo o teste novo de cleanup/relacionados.
+- [x] Nenhum segredo/valor/meta interna em spec, PR ou log.
 
 ## Prova ao vivo
 
@@ -118,3 +118,15 @@ banco (cache novo já nasce limpo); canário antes do lote.
 
 Nenhum. Só nomes de variáveis quando citados (ex.: `DATABASE_URL`),
 nunca valores.
+
+## Resultado (29/12/2026)
+
+Executado: PR #45 (proteções + cache v19) e PR #46 (painel não alarma
+com draft arquivado), CI verde nos dois; dry-run com rollback, canário
+de 1 post (301 conferido) e lote em transação única com travas.
+Publicados 214 → 99 (114 redundantes arquivados com 301 + `sem-titulo`
+despublicado, 410 mantido); 114/114 redirects 301 para o keeper
+conferidos ao vivo; sitemap 200 com 99 `/post/` (antes 213) e nenhum
+slug removido; home 200; busca/listagem sem removidos; painel
+`/health/blog` ok com 99 publicados. Maragogi e Arraial do Cabo
+ficaram inteiros (posts protegidos); Ubatuba manteve 2.

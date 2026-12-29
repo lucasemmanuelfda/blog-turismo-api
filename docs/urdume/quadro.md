@@ -5,13 +5,6 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 (painel ok, home/sitemap 200, CI verde). Fluxo completo em
 [README.md](README.md).
 
-## Fazendo
-
-- [ ] Posts de temas repetidos: arquivar redundantes com redirect 301
-  para o canônico — spec em
-  [specs/0002-posts-redundantes.md](specs/0002-posts-redundantes.md).
-  Fecha com a prova ao vivo (painel, redirects, sitemap).
-
 ## A fazer
 
 - [ ] Prevenção de reincidência de temas repetidos na geração
@@ -45,6 +38,12 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 - Inventar link, preço, avaliação ou qualquer dado não verificado.
 
 ## Feito
+
+- [x] Posts de temas repetidos arquivados com redirect 301 (spec
+  [0002](specs/0002-posts-redundantes.md), PRs #45/#46): 114 redundantes
+  + 1 placeholder despublicados, publicados 214 → 99, 114/114 redirects
+  301 conferidos ao vivo, sitemap com 99 posts e nenhum slug removido,
+  painel ok. Reversível (backup + mapa fora do repo).
 
 - [x] #43 — escapa valores em script inline e unescape em uma passada
   (alertas CodeQL 16–19).
