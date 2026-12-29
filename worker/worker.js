@@ -2163,7 +2163,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v18";
+    const CACHE_VERSION = "v19";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||

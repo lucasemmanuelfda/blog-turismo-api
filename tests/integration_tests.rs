@@ -1262,3 +1262,77 @@ async fn destinations_iata_correto_e_seed_reconcilia_fila_pendente() {
             .unwrap();
     assert_eq!(rak, "MAD", "gerado nao e reescrito");
 }
+
+// Posts redundantes arquivados (draft com published_at) nao podem ser
+// apagados pelo cleanup nem aparecer como "relacionado" de outro post.
+#[tokio::test]
+async fn archived_redundant_post_survives_cleanup_and_is_never_related() {
+    let (_app, state) = test_app(default_settings()).await;
+    let mk = |title: &str, status: PostStatus| PostCreate {
+        title: title.into(),
+        summary: String::new(),
+        content: "conteudo".into(),
+        cover_image: None,
+        status,
+        scheduled_at: None,
+        keywords: vec!["chapada veadeiros trilhas".into()],
+        tags: vec!["Chapada dos Veadeiros".into()],
+        kit_recommendations: vec![],
+        travel_meta: TravelMeta::default(),
+        structured_meta: StructuredMeta::default(),
+        meta_title: String::new(),
+        meta_description: String::new(),
+        category_id: None,
+        related_post_id: None,
+    };
+    let keeper = crud::create_post(&state.db, &mk("Chapada Guia Canonico", PostStatus::Published))
+        .await
+        .unwrap();
+    // Redundante: nasceu publicado, depois arquivado como draft.
+    let archived = crud::create_post(&state.db, &mk("Chapada Guia Repetido", PostStatus::Published))
+        .await
+        .unwrap();
+    crud::update_post(
+        &state.db,
+        archived.id,
+        &blog_turismo_api::schemas::PostUpdate {
+            status: Some(PostStatus::Draft),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let plain_draft = crud::create_post(&state.db, &mk("Rascunho Nunca Publicado", PostStatus::Draft))
+        .await
+        .unwrap();
+    for id in [archived.id, plain_draft.id] {
+        crud::set_post_created_at(&state.db, id, utcnow() - Duration::days(90))
+            .await
+            .unwrap();
+    }
+
+    // Cleanup apaga so o rascunho que nunca foi publicado.
+    let removed = crud::cleanup_stale_drafts(&state.db, 30).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(crud::get_post(&state.db, archived.id).await.unwrap().is_some());
+    assert!(crud::get_post(&state.db, plain_draft.id).await.unwrap().is_none());
+
+    // Backfill nunca escolhe o arquivado como relacionado.
+    crud::backfill_related_posts(&state.db).await.unwrap();
+    let keeper_after = crud::get_post(&state.db, keeper.id).await.unwrap().unwrap();
+    assert!(keeper_after.related_post.is_none());
+
+    // Mesmo com related_post_id apontando p/ o arquivado, o JOIN nao expoe.
+    crud::update_post(
+        &state.db,
+        keeper.id,
+        &blog_turismo_api::schemas::PostUpdate {
+            related_post_id: Some(Some(archived.id)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let keeper_after = crud::get_post(&state.db, keeper.id).await.unwrap().unwrap();
+    assert!(keeper_after.related_post.is_none());
+}
