@@ -681,7 +681,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v18:")) {
+    if (k.startsWith("kv:v19:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));

@@ -5,7 +5,18 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 (painel ok, home/sitemap 200, CI verde). Fluxo completo em
 [README.md](README.md).
 
+## Fazendo
+
+- [ ] Posts de temas repetidos: arquivar redundantes com redirect 301
+  para o canônico — spec em
+  [specs/0002-posts-redundantes.md](specs/0002-posts-redundantes.md).
+  Fecha com a prova ao vivo (painel, redirects, sitemap).
+
 ## A fazer
+
+- [ ] Prevenção de reincidência de temas repetidos na geração
+  (checagem pós-geração, motivo em auto-`skipped` da fila) — spec 0002,
+  fora do escopo da remoção.
 
 - [ ] Triar os alertas CodeQL restantes (17 abertos; maioria parece
   ruído em código de teste) — fechar com justificativa ou corrigir.
@@ -22,7 +33,6 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 Itens aguardando token ou decisão do dono (detalhe fora do repo):
 
 - [ ] Domínio próprio do site.
-- [ ] Posts de temas repetidos (fundir ou pausar).
 - [ ] Consentimento de cookies × scripts de afiliados.
 - [ ] Rate limiting na API.
 - [ ] Proteger a branch `main`.
