@@ -1,6 +1,6 @@
 // Harness de teste local do Worker (Node >= 24). Sem dependências.
 // Roda com: node worker/test-worker.mjs  (na raiz do repo)
-import worker, { TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
+import worker, { TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH, IMPACT_INLINE, IMPACT_HASH } from "./worker.js";
 import { AFFILIATE_PROGRAMS, HOTEL_BOOKING_ENABLED, VALID_IATA_CODES, buildAffiliateUrl } from "./affiliates.js";
 
 const SITE = "https://exemplo.workers.dev";
@@ -218,6 +218,8 @@ async function run() {
   check("home thumb 960", home.includes("/960px-Cidades_2.jpg"));
   check("home cache-control", (homeRes.headers.get("Cache-Control") || "").includes("max-age=300"));
   check("home drive inline", home.includes(DRIVE_INLINE));
+  check("home impact inline no head", home.includes(`<script type="text/javascript">${IMPACT_INLINE}</script>`) && home.indexOf(IMPACT_INLINE) < home.indexOf("</head>"));
+  check("home impact unico", (home.match(/utt\.impactcdn\.com/g) || []).length === 1);
   check("home sem drive script estatico no head", !home.includes('<script async data-cmp-ab="2" src='));
   check("home sem widget busca voos", !home.includes("tpemd.com"));
   const homeCsp = homeRes.headers.get("Content-Security-Policy") || "";
@@ -228,6 +230,10 @@ async function run() {
   check("csp connect drive", homeCsp.includes("connect-src 'self' https://emrld.ltd"));
   check("csp sem widget tpemd", !homeCsp.includes("https://tpemd.com"));
   check("csp tema hash", homeCsp.includes(`'${THEME_HASH}'`));
+  check("csp permite impact script", homeCsp.includes("https://utt.impactcdn.com"));
+  check("csp connect impact", homeCsp.includes("https://*.impactcdn.com"));
+  check("csp impact hash", homeCsp.includes(`'${IMPACT_HASH}'`));
+  check("csp sem unsafe-inline script", !/script-src[^;]*'unsafe-inline'/.test(homeCsp));
   check("home botao tema", home.includes('<button id="tema"'));
   check("home script tema", home.includes('getElementById("tema")'));
 
@@ -238,6 +244,10 @@ async function run() {
   const tDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(THEME_INLINE));
   const tB64 = btoa(String.fromCharCode(...new Uint8Array(tDigest)));
   check("csp tema hash bate com inline", `sha256-${tB64}` === THEME_HASH);
+
+  const iDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(IMPACT_INLINE));
+  const iB64 = btoa(String.fromCharCode(...new Uint8Array(iDigest)));
+  check("csp impact hash bate com inline", `sha256-${iB64}` === IMPACT_HASH);
 
   // Home mostra só 5 posts (hero + 4 cards) + botão p/ próxima página
   // (busca só 6 na API; sem contagem de restantes p/ não baixar 50 posts)
@@ -670,7 +680,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v16:")) {
+    if (k.startsWith("kv:v17:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));
