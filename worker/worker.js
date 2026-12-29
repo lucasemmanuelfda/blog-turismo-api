@@ -65,6 +65,7 @@ export const THEME_HASH = "sha256-aejoEmEiApCSMeJkvrNkMjycpRAGfEps4xH4XThsfQM=";
 // Inline com hash no CSP, igual Drive/tema; só utt.impactcdn.com liberado.
 export const IMPACT_INLINE = `(function(i,m,p,a,c,t){c.ire_o=p;c[p]=c[p]||function(){(c[p].a=c[p].a||[]).push(arguments)};t=a.createElement(m);var z=a.getElementsByTagName(m)[0];t.async=1;t.src=i;z.parentNode.insertBefore(t,z)})('https://utt.impactcdn.com/P-A8540673-969e-4e0b-bb43-5b0ea9f87f241.js','script','impactStat',document,window);impactStat('transformLinks');impactStat('trackImpression');`;
 export const IMPACT_HASH = "sha256-sUSUs1hT78CyAWiG40jKFjQ2Me5urHEAu3IfeOFPq1g=";
+export const IMPACT_ORIGIN = "https://utt.impactcdn.com";
 
 function getDriveSrc(env) {
   const custom = String(env?.TRAVELPAYOUTS_DRIVE_SRC || "").trim();
@@ -113,7 +114,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
 
   const scriptSrc = cspList([
     driveOrigin,
-    "https://utt.impactcdn.com",
+    IMPACT_ORIGIN,
     provider === "cf" && cfToken && "https://static.cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
     provider === "ga4" && gaId && "https://www.googletagmanager.com",
@@ -122,7 +123,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
   const connectSrc = cspList([
     driveOrigin,
     driveOrigin && "https://www.travelpayouts.com",
-    "https://utt.impactcdn.com https://*.impactcdn.com",
+    `${IMPACT_ORIGIN} https://*.impactcdn.com`,
     wlOrigin,
     provider === "cf" && cfToken && "https://cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
