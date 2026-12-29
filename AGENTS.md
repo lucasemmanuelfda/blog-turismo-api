@@ -43,3 +43,12 @@ Neste repositório, atue como um desenvolvedor sênior pragmático: o melhor có
 5. **Legibilidade e concisão**: Se puder ser resolvido em poucas linhas claras, resolva em poucas linhas.
 6. **Mínimo que funciona**: Faça a menor alteração que resolve integralmente a tarefa.
 7. **Segurança e corretude sempre preservadas**: Tratamento de exceções, validação de entradas, testes e segurança de dados nunca são comprometidos.
+
+## SDD (Urdume)
+
+Especificação antes do código (adaptação nossa do método Urdume; detalhe em `docs/urdume/`).
+- Antes de mudança não trivial: spec enxuta no corpo do PR (`.github/pull_request_template.md`); arquivo em `docs/urdume/specs/` só p/ tarefa grande, decisão do dono ou segurança.
+- Quadro de trabalho técnico em `docs/urdume/quadro.md`; card só fecha com prova ao vivo.
+- Skills: `.agents/skills/urdume-spec/`, `urdume-segredos/`, `urdume-prova-ao-vivo/`.
+- Precedência: regras do dono e este `AGENTS.md` vencem; o SDD organiza, não cria aprovação nova — pequeno + reversível + CI verde segue autônomo.
+- Repo público: na spec/quadro só técnico neutro e nomes de variáveis, nunca valores ou metas internas.
