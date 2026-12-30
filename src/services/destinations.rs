@@ -563,16 +563,22 @@ pub async fn pick_next_topic(
         let region = REGION_ORDER[(start_idx + offset) % REGION_ORDER.len()];
         let candidates = pending_for_region(pool, region).await?;
         for item in candidates {
-            if skip_cannibalizing
-                && crate::services::cannibalization::find_cannibalizing_in_rows(
-                    &existing_posts,
-                    &item.topic,
-                    0.60,
-                )
-                .is_some()
-            {
-                mark_topic_skipped(pool, item.id).await?;
-                continue;
+            if skip_cannibalizing {
+                if let Some(existing) =
+                    crate::services::cannibalization::find_cannibalizing_in_rows(
+                        &existing_posts,
+                        &item.topic,
+                        0.60,
+                    )
+                {
+                    tracing::warn!(
+                        topic = %item.topic,
+                        existing = %existing.title,
+                        "Tema da fila pulado por repetido"
+                    );
+                    mark_topic_skipped(pool, item.id).await?;
+                    continue;
+                }
             }
             // Atomic claim: if another run grabbed it first, try the next.
             if let Some(claimed) = claim_topic(pool, item.id).await? {
@@ -582,16 +588,22 @@ pub async fn pick_next_topic(
     }
 
     for item in pending_any(pool).await? {
-        if skip_cannibalizing
-            && crate::services::cannibalization::find_cannibalizing_in_rows(
-                &existing_posts,
-                &item.topic,
-                0.60,
-            )
-            .is_some()
-        {
-            mark_topic_skipped(pool, item.id).await?;
-            continue;
+        if skip_cannibalizing {
+            if let Some(existing) =
+                crate::services::cannibalization::find_cannibalizing_in_rows(
+                    &existing_posts,
+                    &item.topic,
+                    0.60,
+                )
+            {
+                tracing::warn!(
+                    topic = %item.topic,
+                    existing = %existing.title,
+                    "Tema da fila pulado por repetido"
+                );
+                mark_topic_skipped(pool, item.id).await?;
+                continue;
+            }
         }
         if let Some(claimed) = claim_topic(pool, item.id).await? {
             return Ok(Some(claimed));

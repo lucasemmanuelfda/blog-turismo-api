@@ -16,9 +16,12 @@ use crate::{
         ai::{
             get_reflexion_rules, is_fallback_content, record_reflexion_feedback, TravelPostRequest,
         },
-        cannibalization::find_cannibalizing_post,
+        cannibalization::{
+            find_cannibalizing_in_topics, find_cannibalizing_post, find_duplicate_topic,
+        },
         destinations::{
-            mark_topic_generated, pick_next_topic, record_topic_failure, seed_topic_queue,
+            mark_topic_generated, mark_topic_skipped, pick_next_topic, record_topic_failure,
+            seed_topic_queue,
         },
         images::{add_attribution, image_urls, insert_images},
         memory,
@@ -51,6 +54,29 @@ pub struct PersistPostOptions<'a> {
     pub language: Option<&'a str>,
     pub target_audience: Option<&'a str>,
     pub travel_meta_override: Option<TravelMeta>,
+    /// Owner override (manual route `force=true` / CLI `--force`): skip the
+    /// duplicate guard. Automatic routes always pass `false`.
+    pub force: bool,
+    /// Set when the topic came from the queue, so the guard does not compare
+    /// it against the queue itself (see `find_duplicate_topic`).
+    pub queue_id: Option<i32>,
+}
+
+/// Duplicate guard shared by every generation route: a near-duplicate topic
+/// (or generated title) is held with a 409 naming the existing item instead
+/// of becoming another published post.
+async fn ensure_not_duplicate(
+    state: &AppState,
+    topic: &str,
+    queue_id: Option<i32>,
+) -> Result<(), AppError> {
+    if let Some(existing) = find_duplicate_topic(&state.db, topic, queue_id).await? {
+        tracing::warn!(topic = topic, existing = %existing, "Geracao segurada: tema repetido");
+        return Err(AppError::conflict(format!(
+            "Tema repetido segurado: '{topic}' e quase igual a {existing}."
+        )));
+    }
+    Ok(())
 }
 
 pub async fn generate_and_persist_post(
@@ -58,6 +84,9 @@ pub async fn generate_and_persist_post(
     opts: PersistPostOptions<'_>,
 ) -> Result<PostRead, AppError> {
     let topic = opts.topic;
+    if !opts.force {
+        ensure_not_duplicate(state, topic, opts.queue_id).await?;
+    }
     let category_name = opts.category_name;
     let scheduled_at = opts.scheduled_at;
     let mut category = match category_name {
@@ -109,6 +138,12 @@ pub async fn generate_and_persist_post(
             t
         }
     };
+
+    // The AI title can converge to an existing post even when the topic
+    // passed the guard; hold it before spending on images/persistence.
+    if !opts.force {
+        ensure_not_duplicate(state, &title, opts.queue_id).await?;
+    }
 
     // Auto-classify when the caller gave no category (validator flags
     // missing_category and the self-audit would have to fix it later).
@@ -292,6 +327,8 @@ pub async fn generate_post(
             language: request.language.as_deref(),
             target_audience: request.target_audience.as_deref(),
             travel_meta_override: None,
+            force: query.force,
+            queue_id: None,
         },
     )
     .await?;
@@ -366,113 +403,137 @@ pub async fn generate_hourly(
         ));
     }
 
-    let mut item = pick_next_topic(&state.db, true).await?;
-    if item.is_none() {
-        seed_topic_queue(&state.db).await?;
-        item = pick_next_topic(&state.db, true).await?;
-    }
-    let Some(item) = item else {
-        return Err(AppError::service_unavailable(
-            "Fila de temas vazia: nenhum tema pendente para gerar.",
-        ));
-    };
+    // A topic held by the duplicate guard is skipped (not failed) and the
+    // next queued topic is tried in the same window, up to a small cap so a
+    // run of duplicate titles cannot burn unbounded AI calls.
+    let mut skipped_duplicates = 0usize;
+    loop {
+        let mut item = pick_next_topic(&state.db, true).await?;
+        if item.is_none() {
+            seed_topic_queue(&state.db).await?;
+            item = pick_next_topic(&state.db, true).await?;
+        }
+        let Some(item) = item else {
+            return Err(AppError::service_unavailable(
+                "Fila de temas vazia: nenhum tema pendente para gerar.",
+            ));
+        };
 
-    let tmeta = TravelMeta {
-        is_international: item.is_international,
-        iata_code: item.iata_code.clone(),
-        ..Default::default()
-    };
+        let tmeta = TravelMeta {
+            is_international: item.is_international,
+            iata_code: item.iata_code.clone(),
+            ..Default::default()
+        };
 
-    match generate_and_persist_post(
-        &state,
-        PersistPostOptions {
-            topic: &item.topic,
-            category_name: None,
-            scheduled_at: None,
-            provider: "auto",
-            language: None,
-            target_audience: None,
-            travel_meta_override: Some(tmeta),
-        },
-    )
-    .await
-    {
-        Ok(mut post) => {
-            if is_fallback_content(&post.content) {
-                // Clean up dead fallback draft so it doesn't accumulate and trip /health/blog.
-                let _ = crud::delete_post(&state.db, post.id).await;
-                // Count the attempt; after MAX_TOPIC_ATTEMPTS the topic is
-                // retired as 'failed' instead of blocking the queue forever.
-                let outcome = record_topic_failure(&state.db, item.id).await?;
-                let msg = match outcome {
-                    Some((attempts, true)) => format!(
-                        "IA caiu no conteúdo genérico (fallback); tema aposentado após {attempts} tentativas."
-                    ),
-                    Some((attempts, false)) => format!(
-                        "IA caiu no conteúdo genérico (fallback); tema mantido na fila (tentativa {attempts})."
-                    ),
-                    None => "IA caiu no conteúdo genérico (fallback).".to_string(),
+        match generate_and_persist_post(
+            &state,
+            PersistPostOptions {
+                topic: &item.topic,
+                category_name: None,
+                scheduled_at: None,
+                provider: "auto",
+                language: None,
+                target_audience: None,
+                travel_meta_override: Some(tmeta),
+                force: false,
+                queue_id: Some(item.id),
+            },
+        )
+        .await
+        {
+            Ok(mut post) => {
+                if is_fallback_content(&post.content) {
+                    // Clean up dead fallback draft so it doesn't accumulate and trip /health/blog.
+                    let _ = crud::delete_post(&state.db, post.id).await;
+                    // Count the attempt; after MAX_TOPIC_ATTEMPTS the topic is
+                    // retired as 'failed' instead of blocking the queue forever.
+                    let outcome = record_topic_failure(&state.db, item.id).await?;
+                    let msg = match outcome {
+                        Some((attempts, true)) => format!(
+                            "IA caiu no conteúdo genérico (fallback); tema aposentado após {attempts} tentativas."
+                        ),
+                        Some((attempts, false)) => format!(
+                            "IA caiu no conteúdo genérico (fallback); tema mantido na fila (tentativa {attempts})."
+                        ),
+                        None => "IA caiu no conteúdo genérico (fallback).".to_string(),
+                    };
+                    register_generation(&state, false, &msg).await;
+                    return Err(AppError::bad_gateway(msg));
+                }
+                // Autofix + validate before publishing: blocking issues keep the
+                // post as draft (topic still consumed, post awaits review).
+                let (_actions, validation) =
+                    autofix_and_validate_post(&state.db, &mut post).await?;
+                if query.publish && !is_publishable(&validation) {
+                    let issues = publish_blocking_issues(&validation);
+                    mark_topic_generated(&state.db, item.id, post.id).await?;
+                    register_generation(
+                        &state,
+                        false,
+                        &format!(
+                            "post salvo como rascunho (validação): {} — {}",
+                            post.slug,
+                            issues.join("; ")
+                        ),
+                    )
+                    .await;
+                    return Ok(Json(post));
+                }
+                let final_post = if query.publish {
+                    crud::publish_post(&state.db, post.id)
+                        .await?
+                        .unwrap_or(post)
+                } else {
+                    post
                 };
-                register_generation(&state, false, &msg).await;
-                return Err(AppError::bad_gateway(msg));
-            }
-            // Autofix + validate before publishing: blocking issues keep the
-            // post as draft (topic still consumed, post awaits review).
-            let (_actions, validation) = autofix_and_validate_post(&state.db, &mut post).await?;
-            if query.publish && !is_publishable(&validation) {
-                let issues = publish_blocking_issues(&validation);
-                mark_topic_generated(&state.db, item.id, post.id).await?;
+                mark_topic_generated(&state.db, item.id, final_post.id).await?;
                 register_generation(
                     &state,
-                    false,
+                    true,
                     &format!(
-                        "post salvo como rascunho (validação): {} — {}",
-                        post.slug,
-                        issues.join("; ")
+                        "{}: {}",
+                        if query.publish {
+                            "post publicado"
+                        } else {
+                            "post gerado (rascunho)"
+                        },
+                        final_post.slug
                     ),
                 )
                 .await;
-                return Ok(Json(post));
+                return Ok(Json(final_post));
             }
-            let final_post = if query.publish {
-                crud::publish_post(&state.db, post.id)
-                    .await?
-                    .unwrap_or(post)
-            } else {
-                post
-            };
-            mark_topic_generated(&state.db, item.id, final_post.id).await?;
-            register_generation(
-                &state,
-                true,
-                &format!(
-                    "{}: {}",
-                    if query.publish { "post publicado" } else { "post gerado (rascunho)" },
-                    final_post.slug
-                ),
-            )
-            .await;
-            Ok(Json(final_post))
-        }
-        Err(err) => {
-            // Transient failure returns the claimed topic to 'pending' for
-            // the next cron window, counting the attempt; after
-            // MAX_TOPIC_ATTEMPTS it is retired as 'failed'.
-            let outcome = record_topic_failure(&state.db, item.id).await.ok().flatten();
-            let suffix = match outcome {
-                Some((attempts, true)) => {
-                    format!(" (tema aposentado após {attempts} tentativas)")
+            Err(AppError::Conflict(reason)) => {
+                // Duplicate topic/title: retire as 'skipped' with the reason
+                // in the log/panel detail, then try the next queued topic.
+                mark_topic_skipped(&state.db, item.id).await?;
+                skipped_duplicates += 1;
+                tracing::warn!(topic = %item.topic, reason = %reason, "Tema da fila pulado por repetido");
+                if skipped_duplicates >= 3 {
+                    register_generation(&state, false, &reason).await;
+                    return Err(AppError::conflict(reason));
                 }
-                Some((attempts, false)) => format!(" (tentativa {attempts})"),
-                None => String::new(),
-            };
-            register_generation(
-                &state,
-                false,
-                &format!("{}: {err}{suffix}", item.topic),
-            )
-            .await;
-            Err(AppError::bad_gateway("Falha ao gerar artigo horário."))
+            }
+            Err(err) => {
+                // Transient failure returns the claimed topic to 'pending' for
+                // the next cron window, counting the attempt; after
+                // MAX_TOPIC_ATTEMPTS it is retired as 'failed'.
+                let outcome = record_topic_failure(&state.db, item.id).await.ok().flatten();
+                let suffix = match outcome {
+                    Some((attempts, true)) => {
+                        format!(" (tema aposentado após {attempts} tentativas)")
+                    }
+                    Some((attempts, false)) => format!(" (tentativa {attempts})"),
+                    None => String::new(),
+                };
+                register_generation(
+                    &state,
+                    false,
+                    &format!("{}: {err}{suffix}", item.topic),
+                )
+                .await;
+                return Err(AppError::bad_gateway("Falha ao gerar artigo horário."));
+            }
         }
     }
 }
@@ -509,11 +570,21 @@ pub async fn generate_daily(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(cannibal) = find_cannibalizing_post(&state.db, trimmed, 0.60).await? {
+        if let Some(existing) = find_duplicate_topic(&state.db, trimmed, None).await? {
             tracing::info!(
                 topic = trimmed,
-                existing = %cannibal.title,
-                "Tópico ignorado por risco de canibalização"
+                existing = %existing,
+                "Topico diario pulado por repetido"
+            );
+            continue;
+        }
+        // Two paraphrases in the same batch must not both be selected:
+        // neither is in the DB yet when the batch is chosen.
+        if let Some(existing) = find_cannibalizing_in_topics(&valid_topics, trimmed, 0.60) {
+            tracing::info!(
+                topic = trimmed,
+                existing = %existing,
+                "Topico diario pulado: repetido dentro do lote"
             );
             continue;
         }
@@ -540,6 +611,8 @@ pub async fn generate_daily(
                 language: None,
                 target_audience: None,
                 travel_meta_override: None,
+                force: false,
+                queue_id: None,
             },
         )
         .await

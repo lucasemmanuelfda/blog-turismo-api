@@ -26,7 +26,7 @@ use blog_turismo_api::{
             check_quality_gate, contextual_kit, ensure_quality_gate, get_reflexion_rules,
             is_fallback_content, record_reflexion_feedback, AiService,
         },
-        cannibalization::find_cannibalizing_post,
+        cannibalization::{find_cannibalizing_post, find_duplicate_topic},
         destinations::{seed_topic_queue, GLOBAL_DESTINATIONS},
         google_indexing::parse_sitemap_locs,
         images::{
@@ -1338,4 +1338,88 @@ async fn archived_redundant_post_survives_cleanup_and_is_never_related() {
     .unwrap();
     let keeper_after = crud::get_post(&state.db, keeper.id).await.unwrap().unwrap();
     assert!(keeper_after.related_post.is_none());
+}
+
+// Trava anti-repetido: candidato quase igual a post publicado/agendado ou a
+// tema ainda na fila e segurado antes de gerar; angulo distinto passa.
+#[tokio::test]
+async fn duplicate_guard_covers_posts_scheduled_and_queue() {
+    let (_app, state) = test_app(default_settings()).await;
+    let mk = |title: &str, status: PostStatus| PostCreate {
+        title: title.into(),
+        summary: String::new(),
+        content: "conteudo".into(),
+        cover_image: None,
+        status,
+        scheduled_at: None,
+        keywords: vec![],
+        tags: vec![],
+        kit_recommendations: vec![],
+        travel_meta: TravelMeta::default(),
+        structured_meta: StructuredMeta::default(),
+        meta_title: String::new(),
+        meta_description: String::new(),
+        category_id: None,
+        related_post_id: None,
+    };
+    crud::create_post(
+        &state.db,
+        &mk(
+            "Praias do Nordeste: guia prático e completo",
+            PostStatus::Published,
+        ),
+    )
+    .await
+    .unwrap();
+    crud::create_post(
+        &state.db,
+        &mk("Seul na Coreia do Sul: palácios e transporte", PostStatus::Scheduled),
+    )
+    .await
+    .unwrap();
+
+    // Par real de 30/12/2026: parafrase do post publicado e barrada.
+    let hit = find_duplicate_topic(
+        &state.db,
+        "As melhores praias do Nordeste para visitar o ano todo",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(hit.is_some(), "parafrase do Nordeste deveria ser segurada");
+
+    // Agendado tambem barra.
+    assert!(find_duplicate_topic(&state.db, "Palácios de Seul: roteiro completo", None)
+        .await
+        .unwrap()
+        .is_some());
+
+    // Tema ainda na fila barra candidato de outra rota...
+    seed_topic_queue(&state.db).await.unwrap();
+    let hit = find_duplicate_topic(&state.db, "Vinícolas de Mendoza: roteiro completo", None)
+        .await
+        .unwrap();
+    assert!(
+        hit.as_deref().is_some_and(|h| h.contains("fila")),
+        "esperava bloqueio pela fila, veio: {hit:?}"
+    );
+    // ...mas o proprio tema da fila nao se bloqueia.
+    assert!(find_duplicate_topic(
+        &state.db,
+        "Mendoza na Argentina: vinícolas e Cordilheira",
+        Some(1),
+    )
+    .await
+    .unwrap()
+    .is_none());
+
+    // Angulo distinto no mesmo destino passa.
+    assert!(find_duplicate_topic(
+        &state.db,
+        "Onde comer em Lisboa: restaurantes e mercados",
+        None,
+    )
+    .await
+    .unwrap()
+    .is_none());
 }

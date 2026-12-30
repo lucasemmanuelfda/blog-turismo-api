@@ -13,6 +13,7 @@ use crate::{
     },
     scheduler,
     services::{
+        cannibalization::{find_cannibalizing_in_topics, find_duplicate_topic},
         destinations,
         google_indexing,
         images::{add_attribution, extract_clean_keyword, image_urls, insert_images, strip_markdown_images, wikimedia_search},
@@ -69,6 +70,9 @@ pub enum Command {
         topic: String,
         #[arg(long)]
         category: Option<String>,
+        /// Gera mesmo se o tema for quase repetido (decisao do dono)
+        #[arg(long)]
+        force: bool,
     },
     /// Gera lote diário de posts
     Daily {
@@ -235,7 +239,7 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
             println!("[OK] Rascunhos obsoletos removidos (>{days} dias): {drafts}");
             println!("[OK] Redirecionamentos orfaos removidos: {redirects}");
         }
-        Command::Generate { topic, category } => {
+        Command::Generate { topic, category, force } => {
             let state = AppState::new(pool.clone(), settings);
             println!("Iniciando geracao de artigo para o tema: '{topic}'...");
             let post = generate_and_persist_post(
@@ -248,6 +252,8 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
                     language: None,
                     target_audience: None,
                     travel_meta_override: None,
+                    force,
+                    queue_id: None,
                 },
             )
             .await
@@ -260,89 +266,139 @@ pub async fn run_cli(cli: Cli, settings: Settings) -> Result<(), String> {
         Command::Daily { count } => {
             let state = AppState::new(pool.clone(), settings);
             let topics = topics_of_the_day(&state).await;
-            let selected: Vec<String> = topics.into_iter().take(count).collect();
+            let mut selected: Vec<String> = Vec::new();
+            for candidate in topics {
+                if selected.len() >= count {
+                    break;
+                }
+                let trimmed = candidate.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match find_duplicate_topic(&state.db, trimmed, None).await {
+                    Ok(Some(existing)) => {
+                        println!("[PULADO] Tema repetido '{trimmed}': ja existe {existing}");
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+                if let Some(existing) =
+                    find_cannibalizing_in_topics(&selected, trimmed, 0.60)
+                {
+                    println!("[PULADO] Tema repetido no lote '{trimmed}': ja selecionado '{existing}'");
+                    continue;
+                }
+                selected.push(trimmed.to_string());
+            }
             println!("Topicos selecionados para hoje: {selected:?}");
             for t in selected {
                 println!("Gerando post para: {t}...");
-                let post = generate_and_persist_post(
+                match generate_and_persist_post(
                     &state,
                     PersistPostOptions {
-                        topic: t.trim(),
+                        topic: &t,
                         category_name: None,
                         scheduled_at: Some(utcnow()),
                         provider: "auto",
                         language: None,
                         target_audience: None,
                         travel_meta_override: None,
+                        force: false,
+                        queue_id: None,
                     },
                 )
                 .await
-                .map_err(|e| e.to_string())?;
-                println!("  [OK] Post criado: {} ({})", post.title, post.slug);
+                {
+                    Ok(post) => println!("  [OK] Post criado: {} ({})", post.title, post.slug),
+                    // Titulo gerado repetido: segura este e segue o lote.
+                    Err(e) if e.status_code() == axum::http::StatusCode::CONFLICT => {
+                        println!("  [PULADO] {e}");
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
         Command::Hourly { publish } => {
             let state = AppState::new(pool.clone(), settings);
-            let mut item = destinations::pick_next_topic(&state.db, true)
-                .await
-                .map_err(|e| e.to_string())?;
-            if item.is_none() {
-                destinations::seed_topic_queue(&state.db)
+            let mut skipped_duplicates = 0usize;
+            loop {
+                let mut item = destinations::pick_next_topic(&state.db, true)
                     .await
                     .map_err(|e| e.to_string())?;
-                item = destinations::pick_next_topic(&state.db, true)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
-            let item = item.ok_or_else(|| "Fila de temas vazia.".to_string())?;
-            let tmeta = crate::schemas::TravelMeta {
-                is_international: item.is_international,
-                iata_code: item.iata_code.clone(),
-                ..Default::default()
-            };
-            let post_result = generate_and_persist_post(
-                &state,
-                PersistPostOptions {
-                    topic: &item.topic,
-                    category_name: None,
-                    scheduled_at: None,
-                    provider: "auto",
-                    language: None,
-                    target_audience: None,
-                    travel_meta_override: Some(tmeta),
-                },
-            )
-            .await;
-            let mut post = match post_result {
-                Ok(post) => post,
-                Err(e) => {
-                    let _ = destinations::record_topic_failure(&state.db, item.id).await;
-                    return Err(e.to_string());
+                if item.is_none() {
+                    destinations::seed_topic_queue(&state.db)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    item = destinations::pick_next_topic(&state.db, true)
+                        .await
+                        .map_err(|e| e.to_string())?;
                 }
-            };
-            if crate::services::ai::is_fallback_content(&post.content) {
-                let _ = crud::delete_post(&state.db, post.id).await;
-                let _ = destinations::record_topic_failure(&state.db, item.id).await;
-                return Err("IA caiu no fallback; tentativa registrada na fila.".to_string());
-            }
-            // Same publish gate as HTTP hourly: invalid stays draft.
-            let (_actions, validation) =
-                crate::services::validator::autofix_and_validate_post(&state.db, &mut post)
+                let item = item.ok_or_else(|| "Fila de temas vazia.".to_string())?;
+                let tmeta = crate::schemas::TravelMeta {
+                    is_international: item.is_international,
+                    iata_code: item.iata_code.clone(),
+                    ..Default::default()
+                };
+                let post_result = generate_and_persist_post(
+                    &state,
+                    PersistPostOptions {
+                        topic: &item.topic,
+                        category_name: None,
+                        scheduled_at: None,
+                        provider: "auto",
+                        language: None,
+                        target_audience: None,
+                        travel_meta_override: Some(tmeta),
+                        force: false,
+                        queue_id: Some(item.id),
+                    },
+                )
+                .await;
+                let mut post = match post_result {
+                    Ok(post) => post,
+                    Err(e) if e.status_code() == axum::http::StatusCode::CONFLICT => {
+                        // Tema/titulo repetido: pula o tema e tenta o proximo.
+                        destinations::mark_topic_skipped(&state.db, item.id)
+                            .await
+                            .map_err(|err| err.to_string())?;
+                        skipped_duplicates += 1;
+                        println!("[PULADO] Tema repetido '{}': {e}", item.topic);
+                        if skipped_duplicates >= 3 {
+                            return Err(e.to_string());
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = destinations::record_topic_failure(&state.db, item.id).await;
+                        return Err(e.to_string());
+                    }
+                };
+                if crate::services::ai::is_fallback_content(&post.content) {
+                    let _ = crud::delete_post(&state.db, post.id).await;
+                    let _ = destinations::record_topic_failure(&state.db, item.id).await;
+                    return Err("IA caiu no fallback; tentativa registrada na fila.".to_string());
+                }
+                // Same publish gate as HTTP hourly: invalid stays draft.
+                let (_actions, validation) =
+                    crate::services::validator::autofix_and_validate_post(&state.db, &mut post)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                let publish = publish && crate::services::validator::is_publishable(&validation);
+                let final_post = if publish {
+                    crud::publish_post(&state.db, post.id)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .unwrap_or(post)
+                } else {
+                    post
+                };
+                destinations::mark_topic_generated(&state.db, item.id, final_post.id)
                     .await
                     .map_err(|e| e.to_string())?;
-            let publish = publish && crate::services::validator::is_publishable(&validation);
-            let final_post = if publish {
-                crud::publish_post(&state.db, post.id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .unwrap_or(post)
-            } else {
-                post
-            };
-            destinations::mark_topic_generated(&state.db, item.id, final_post.id)
-                .await
-                .map_err(|e| e.to_string())?;
-            println!("[OK] Post global gerado: {} ({})", final_post.title, final_post.slug);
+                println!("[OK] Post global gerado: {} ({})", final_post.title, final_post.slug);
+                break;
+            }
         }
         Command::RefreshAllImages => {
             let state = AppState::new(pool.clone(), settings);
