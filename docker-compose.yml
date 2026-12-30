@@ -1,3 +1,12 @@
+# Desenvolvimento local. Credenciais NÃO ficam neste arquivo: defina num
+# arquivo .env ao lado (gitignored, nunca commitar) ou no ambiente:
+#   POSTGRES_PASSWORD=...   (obrigatória)
+#   ADMIN_KEY=...           (obrigatória)
+#   POSTGRES_USER=postgres  (opcional)
+#   POSTGRES_DB=blog_turismo (opcional)
+# Sem as obrigatórias o compose falha na hora com erro claro (${VAR:?erro}).
+# Obs.: evite caracteres especiais de URL (@ : / # ?) na senha do Postgres,
+# pois ela entra montada na DATABASE_URL abaixo.
 services:
   api:
     build: .
@@ -5,28 +14,31 @@ services:
     ports:
       - "8000:8000"
     environment:
-      - ENVIRONMENT=development
-      - DATABASE_URL=postgresql://postgres:postgres@db:5432/blog_turismo
-      - ADMIN_KEY=dev-secret-admin-key-12345
-      - CORS_ORIGINS=http://localhost:8000,http://127.0.0.1:8000
+      ENVIRONMENT: development
+      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}@db:5432/${POSTGRES_DB:-blog_turismo}?sslmode=disable
+      ADMIN_KEY: ${ADMIN_KEY:?defina ADMIN_KEY no .env}
+      CORS_ORIGINS: http://localhost:8000,http://127.0.0.1:8000
     depends_on:
       db:
         condition: service_healthy
     restart: unless-stopped
 
   db:
-    image: postgres:16-alpine
+    # Pinado por digest (índice multi-arch, conferido via registry em
+    # 2026-12-28); Dependabot (docker) propõe as atualizações.
+    image: postgres:16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: blog-turismo-db
     environment:
-      POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: postgres
-      POSTGRES_DB: blog_turismo
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD no .env}
+      POSTGRES_DB: ${POSTGRES_DB:-blog_turismo}
     ports:
-      - "5432:5432"
+      # Só localhost: o Postgres de dev não fica exposto na rede local.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d blog_turismo"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 5s
       retries: 5

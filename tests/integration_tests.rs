@@ -1197,3 +1197,145 @@ async fn image_fallback_chain_legal_sources_only() {
     .await;
     assert!(urls.is_empty());
 }
+
+#[tokio::test]
+async fn destinations_iata_correto_e_seed_reconcilia_fila_pendente() {
+    // IATA do próprio destino (não hub de outra cidade/país): regressão de
+    // Melbourne=SYD, Marrakech=MAD, Cairo/Luxor/Zanzibar/Nairóbi=DOH etc.
+    let iata_of = |dest: &str| {
+        GLOBAL_DESTINATIONS
+            .iter()
+            .find(|(_, d, ..)| *d == dest)
+            .map(|(.., iata)| *iata)
+    };
+    for (dest, expected) in [
+        ("Melbourne", "MEL"),
+        ("Marrakech", "RAK"),
+        ("Auckland", "AKL"),
+        ("Queenstown", "ZQN"),
+        ("Gold Coast", "OOL"),
+        ("Cairo", "CAI"),
+        ("Luxor", "LXR"),
+        ("Zanzibar", "ZNZ"),
+        ("Nairóbi", "NBO"),
+        ("Sydney", "SYD"),
+        ("Doha", "DOH"),
+        ("Madri", "MAD"),
+    ] {
+        assert_eq!(iata_of(dest), Some(expected), "IATA de {dest}");
+    }
+
+    // Fila já gravada com IATA errado: o seed reconcilia a linha 'pending'
+    // sem duplicar tópicos e sem reescrever linha já gerada.
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    assert_eq!(
+        seed_topic_queue(&pool).await.unwrap() as usize,
+        GLOBAL_DESTINATIONS.len()
+    );
+    let db::DbPool::Sqlite(p) = &pool else {
+        panic!("sqlite esperado");
+    };
+    sqlx::query("UPDATE topic_queue SET iata_code = 'SYD' WHERE destination = 'Melbourne'")
+        .execute(p)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE topic_queue SET iata_code = 'MAD', status = 'generated' \
+         WHERE destination = 'Marrakech'",
+    )
+    .execute(p)
+    .await
+    .unwrap();
+
+    assert_eq!(seed_topic_queue(&pool).await.unwrap(), 0, "seed idempotente");
+    let mel: String =
+        sqlx::query_scalar("SELECT iata_code FROM topic_queue WHERE destination = 'Melbourne'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(mel, "MEL", "pendente reconciliado");
+    let rak: String =
+        sqlx::query_scalar("SELECT iata_code FROM topic_queue WHERE destination = 'Marrakech'")
+            .fetch_one(p)
+            .await
+            .unwrap();
+    assert_eq!(rak, "MAD", "gerado nao e reescrito");
+}
+
+// Posts redundantes arquivados (draft com published_at) nao podem ser
+// apagados pelo cleanup nem aparecer como "relacionado" de outro post.
+#[tokio::test]
+async fn archived_redundant_post_survives_cleanup_and_is_never_related() {
+    let (_app, state) = test_app(default_settings()).await;
+    let mk = |title: &str, status: PostStatus| PostCreate {
+        title: title.into(),
+        summary: String::new(),
+        content: "conteudo".into(),
+        cover_image: None,
+        status,
+        scheduled_at: None,
+        keywords: vec!["chapada veadeiros trilhas".into()],
+        tags: vec!["Chapada dos Veadeiros".into()],
+        kit_recommendations: vec![],
+        travel_meta: TravelMeta::default(),
+        structured_meta: StructuredMeta::default(),
+        meta_title: String::new(),
+        meta_description: String::new(),
+        category_id: None,
+        related_post_id: None,
+    };
+    let keeper = crud::create_post(&state.db, &mk("Chapada Guia Canonico", PostStatus::Published))
+        .await
+        .unwrap();
+    // Redundante: nasceu publicado, depois arquivado como draft.
+    let archived = crud::create_post(&state.db, &mk("Chapada Guia Repetido", PostStatus::Published))
+        .await
+        .unwrap();
+    crud::update_post(
+        &state.db,
+        archived.id,
+        &blog_turismo_api::schemas::PostUpdate {
+            status: Some(PostStatus::Draft),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let plain_draft = crud::create_post(&state.db, &mk("Rascunho Nunca Publicado", PostStatus::Draft))
+        .await
+        .unwrap();
+    for id in [archived.id, plain_draft.id] {
+        crud::set_post_created_at(&state.db, id, utcnow() - Duration::days(90))
+            .await
+            .unwrap();
+    }
+
+    // Painel: arquivado nao conta como rascunho problematico.
+    assert_eq!(crud::count_never_published_drafts(&state.db).await.unwrap(), 1);
+
+    // Cleanup apaga so o rascunho que nunca foi publicado.
+    let removed = crud::cleanup_stale_drafts(&state.db, 30).await.unwrap();
+    assert_eq!(removed, 1);
+    assert!(crud::get_post(&state.db, archived.id).await.unwrap().is_some());
+    assert!(crud::get_post(&state.db, plain_draft.id).await.unwrap().is_none());
+
+    // Backfill nunca escolhe o arquivado como relacionado.
+    crud::backfill_related_posts(&state.db).await.unwrap();
+    let keeper_after = crud::get_post(&state.db, keeper.id).await.unwrap().unwrap();
+    assert!(keeper_after.related_post.is_none());
+
+    // Mesmo com related_post_id apontando p/ o arquivado, o JOIN nao expoe.
+    crud::update_post(
+        &state.db,
+        keeper.id,
+        &blog_turismo_api::schemas::PostUpdate {
+            related_post_id: Some(Some(archived.id)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let keeper_after = crud::get_post(&state.db, keeper.id).await.unwrap().unwrap();
+    assert!(keeper_after.related_post.is_none());
+}

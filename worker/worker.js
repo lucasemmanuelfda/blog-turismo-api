@@ -41,6 +41,16 @@ const POST_CACHE = { "Cache-Control": "public, max-age=3600, s-maxage=3600, stal
 
 const cspList = (extra) => ["'self'", ...extra.filter(Boolean)].join(" ");
 
+// JSON.stringify nao escapa "<": um valor com "</script>" fecharia o script
+// inline e injetaria HTML na pagina. Escapar <>& como \uXXXX mantem o valor
+// identico ao ser lido pelo JS/JSON, mas nunca fecha a tag (CodeQL 17-19).
+function jsonForScript(value) {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026");
+}
+
 // Cloudflare Web Analytics (sem cookies). Preencha o token do painel ou env para ativar.
 const CF_BEACON_TOKEN = "";
 
@@ -49,7 +59,7 @@ const CF_BEACON_TOKEN = "";
 // primeiro clique relevante do visitante (sem carregar para crawlers ou sem consentimento).
 const DRIVE_SRC = "https://emrld.ltd/NTc0Nzcw.js?t=574770";
 function makeDriveInline(src) {
-  return `(function(){var ck="tp-consent",u=${JSON.stringify(src)};function l(){if(window.__driveLoaded||document.querySelector('script[data-tp-drive="1"]'))return;window.__driveLoaded=1;var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.dataset.tpDrive="1";s.src=u;document.head.appendChild(s)}try{if(localStorage.getItem(ck)==="granted"){l();return}}catch(e){}window.addEventListener("tp:consent-granted",l,{once:true})})();`;
+  return `(function(){var ck="tp-consent",u=${jsonForScript(src)};function l(){if(window.__driveLoaded||document.querySelector('script[data-tp-drive="1"]'))return;window.__driveLoaded=1;var s=document.createElement("script");s.async=true;s.dataset.cmpAb="2";s.dataset.tpDrive="1";s.src=u;document.head.appendChild(s)}try{if(localStorage.getItem(ck)==="granted"){l();return}}catch(e){}window.addEventListener("tp:consent-granted",l,{once:true})})();`;
 }
 export const DRIVE_INLINE = makeDriveInline(DRIVE_SRC);
 export const DRIVE_HASH = "sha256-/KLQ4ADEhE4+cIfl5TaiZnnkj4Z/ktQIRW28vtMuaeY=";
@@ -58,6 +68,14 @@ export const DRIVE_HASH = "sha256-/KLQ4ADEhE4+cIfl5TaiZnnkj4Z/ktQIRW28vtMuaeY=";
 // Sem JS, o CSS segue a preferência do sistema; com JS, data-theme vence.
 export const THEME_INLINE = `(function(){var k="tp-tema",r=document.documentElement;try{var s=localStorage.getItem(k);if(s)r.dataset.theme=s}catch(e){}function u(){var b=document.getElementById("tema");if(!b)return;var d=r.dataset.theme==="dark"||(!r.dataset.theme&&window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches);b.textContent=d?"Modo claro":"Modo escuro";b.onclick=function(){var n=d?"light":"dark";r.dataset.theme=n;try{localStorage.setItem(k,n)}catch(e){}u()}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",u)}else{u()}})();`;
 export const THEME_HASH = "sha256-aejoEmEiApCSMeJkvrNkMjycpRAGfEps4xH4XThsfQM=";
+
+// Impact (impact.com): snippet oficial colado pelo dono em 29/12/2026, no <head>
+// de todas as páginas (verificação "Add Website" procura na homepage;
+// transformLinks precisa rodar onde estão os links de parceiros).
+// Inline com hash no CSP, igual Drive/tema; só utt.impactcdn.com liberado.
+export const IMPACT_INLINE = `(function(i,m,p,a,c,t){c.ire_o=p;c[p]=c[p]||function(){(c[p].a=c[p].a||[]).push(arguments)};t=a.createElement(m);var z=a.getElementsByTagName(m)[0];t.async=1;t.src=i;z.parentNode.insertBefore(t,z)})('https://utt.impactcdn.com/P-A8540673-969e-4e0b-bb43-5b0ea9f87f241.js','script','impactStat',document,window);impactStat('transformLinks');impactStat('trackImpression');`;
+export const IMPACT_HASH = "sha256-sUSUs1hT78CyAWiG40jKFjQ2Me5urHEAu3IfeOFPq1g=";
+export const IMPACT_ORIGIN = "https://utt.impactcdn.com";
 
 function getDriveSrc(env) {
   const custom = String(env?.TRAVELPAYOUTS_DRIVE_SRC || "").trim();
@@ -106,6 +124,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
 
   const scriptSrc = cspList([
     driveOrigin,
+    IMPACT_ORIGIN,
     provider === "cf" && cfToken && "https://static.cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
     provider === "ga4" && gaId && "https://www.googletagmanager.com",
@@ -114,6 +133,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
   const connectSrc = cspList([
     driveOrigin,
     driveOrigin && "https://www.travelpayouts.com",
+    `${IMPACT_ORIGIN} https://*.impactcdn.com`,
     wlOrigin,
     provider === "cf" && cfToken && "https://cloudflareinsights.com",
     provider === "plausible" && plausibleDomain && "https://plausible.io",
@@ -134,6 +154,7 @@ function buildStaticCsp(env = {}, hashTokens = []) {
 const CSP = buildStaticCsp({}, [
   DRIVE_INLINE && `'${DRIVE_HASH}'`,
   THEME_INLINE && `'${THEME_HASH}'`,
+  IMPACT_INLINE && `'${IMPACT_HASH}'`,
 ]);
 
 const SECURITY_HEADERS = {
@@ -210,8 +231,11 @@ function goneResponse() {
     }),
   });
 }
+const HTML_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'" };
 function unescapeHtml(s) {
-  return String(s || "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+  // Uma passada so: "&amp;lt;" vira "&lt;" (texto literal), nao "<".
+  // Em cadeia, o "&" gerado pelo primeiro replace era reprocessado (duplo unescape).
+  return String(s || "").replace(/&(amp|lt|gt|quot|#39);/g, (m, e) => HTML_ENTITIES[e]);
 }
 
 // Google só aceita lastmod em YYYY-MM-DD (ou datetime W3C com fuso).
@@ -823,6 +847,7 @@ ${ogImage ? `<meta property="og:image" content="${esc(ogImage)}">
 <meta name="twitter:image" content="${esc(ogImage)}">` : `<meta name="twitter:card" content="summary_large_image">`}
 ${t.jsonld ? `<script type="application/ld+json">${t.jsonld}</script>` : ""}
 <link rel="stylesheet" href="/assets/site-v14.css">
+${t.impactInline ? `<script type="text/javascript">${t.impactInline}</script>` : ""}
 ${t.driveInline ? `<script>${t.driveInline}</script>` : ""}
 ${t.themeInline ? `<script>${t.themeInline}</script>` : ""}
 ${t.analyticsHead || ""}
@@ -874,7 +899,7 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 </div>`;
 
   const gaLoader = gaEnabled
-    ? `var gid=${JSON.stringify(gaId)};function loadGa(){try{window["ga-disable-"+gid]=false}catch(e){}if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true,send_page_view:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
+    ? `var gid=${jsonForScript(gaId)};function loadGa(){try{window["ga-disable-"+gid]=false}catch(e){}if(window.__gaLoaded)return;window.__gaLoaded=1;window.dataLayer=window.dataLayer||[];window.gtag=function(){window.dataLayer.push(arguments)};window.gtag("js",new Date());window.gtag("config",gid,{anonymize_ip:true,send_page_view:true});var s=document.createElement("script");s.async=true;s.src="https://www.googletagmanager.com/gtag/js?id="+encodeURIComponent(gid);document.head.appendChild(s)}`
     : `var gid="";function loadGa(){}`;
 
   const readyHelper = `function ready(fn){if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",fn,{once:true})}else{fn()}}`;
@@ -887,7 +912,7 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 
   const uxInit = `ready(function(){var topBtn=document.getElementById("back-to-top");if(topBtn){window.addEventListener("scroll",function(){topBtn.hidden=window.scrollY<360},{passive:true});topBtn.onclick=function(){window.scrollTo({top:0,behavior:"smooth"})}}document.addEventListener("click",function(e){var cb=e.target&&e.target.closest?e.target.closest("[data-copy-url]"):null;if(cb){var u=cb.dataset.copyUrl||window.location.href;if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(u).then(function(){cb.textContent="Link copiado!"}).catch(function(){})}}});if("IntersectionObserver" in window){var hs=document.querySelectorAll(".content h2[id]");if(hs.length){var tocObs=new IntersectionObserver(function(es){es.forEach(function(en){if(en.isIntersecting){document.querySelectorAll(".toc a").forEach(function(lk){lk.classList.toggle("toc-active",lk.getAttribute("href")==="#"+en.target.id)})}})},{rootMargin:"-20% 0px -65% 0px"});hs.forEach(function(h){tocObs.observe(h)})}}});`;
 
-  const trackInit = `var pSlug=${JSON.stringify(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug})});`;
+  const trackInit = `var pSlug=${jsonForScript(String(slug || ""))};function emit(ev,props){try{if(typeof window.plausible==="function")window.plausible(ev,{props:props});var ok=false;try{ok=localStorage.getItem("tp-consent")==="granted"}catch(e){}if(ok&&typeof window.gtag==="function")window.gtag("event",ev,props)}catch(e){}}document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("[data-aff-program]"):null;if(a)emit("affiliate_click",{program:a.dataset.affProgram||"",position:a.dataset.affPos||"",post:pSlug})});document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.matches)return;if(f.matches("[data-track-search]"))emit("site_search",{post:pSlug})});`;
 
   const runtimeScript = `(function(){${readyHelper}${trackInit}${consentInit}${wlInit}${uxInit}})();`;
   return { headTags, bodyHtml, runtimeScript };
@@ -896,14 +921,16 @@ function buildAnalyticsConfig(env = {}, slug = "") {
 async function renderHtmlResponse(t, env = {}, extraHeaders = {}, status = 200) {
   const driveInline = getDriveInline(env);
   const themeInline = THEME_INLINE;
+  const impactInline = IMPACT_INLINE;
   const analytics = buildAnalyticsConfig(env, t.post?.slug || "");
-  const inlineScripts = [driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
+  const inlineScripts = [impactInline, driveInline, themeInline, analytics.runtimeScript].filter(Boolean);
   const gscToken = env?.GOOGLE_SITE_VERIFICATION !== undefined
     ? String(env.GOOGLE_SITE_VERIFICATION).trim()
     : GOOGLE_SITE_VERIFICATION;
   const html = page({
     ...t,
     gscToken,
+    impactInline,
     driveInline,
     themeInline,
     analyticsHead: analytics.headTags,
@@ -1056,10 +1083,10 @@ function postJsonLd(a, origin = SITE_ORIGIN) {
     graph.push(faqLd);
   }
 
-  return JSON.stringify({
+  return jsonForScript({
     "@context": "https://schema.org",
     "@graph": graph,
-  }).replace(/</g, "\\u003c");
+  });
 }
 
 // ---------- Acesso à API ----------
@@ -1068,7 +1095,7 @@ async function fetchWithRetry(url, options = {}, retries = 2) {
   for (let i = 0; i <= retries; i++) {
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(9000), ...options });
-      if ([502, 503, 504].includes(res.status) && i < retries) {
+      if ([500, 502, 503, 504].includes(res.status) && i < retries) {
         await new Promise((r) => setTimeout(r, 500 * (i + 1)));
         continue;
       }
@@ -1317,7 +1344,7 @@ function privacidadePage(origin, env = {}) {
 <p>Esta política explica como o Blog Turismo trata informações dos visitantes, em linha com a Lei Geral de Proteção de Dados (LGPD).</p>
 <h2>Cookies</h2>
 <p>Este site não usa cookies próprios de rastreamento nem de publicidade por padrão, e não identifica visitantes.</p>
-<p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
+<p>Para monetizar links de parceiros, carregamos um script da Travelpayouts uma única vez após consentimento LGPD do visitante. Também carregamos o script da Impact (impact.com), que transforma links de parceiros e registra impressões para atribuição de comissão, podendo gravar cookies de atribuição. Ao clicar em um link de parceiro, o site de destino pode gravar cookies de atribuição conforme as políticas dele.</p>
 <h2>Análises e consentimento (LGPD)</h2>
 <p>Por padrão, podemos usar estatísticas agregadas e sem cookies (Cloudflare Web Analytics ou Plausible). Tanto o script da Travelpayouts quanto análises opcionais com cookies (como GA4) aguardam o aceite explícito no aviso de privacidade antes do carregamento.</p>
 <p><button type="button" class="btn btn-sm btn-outline-primary" data-open-consent="1">Gerenciar cookies</button></p>
@@ -1527,6 +1554,46 @@ function travelHtml(post, env = {}) {
   return renderHotelBookingBlock(post, env);
 }
 
+// Posts Tier A / piloto de afiliados: recebem boost no "Leia também" para
+// concentrar links internos (e tráfego) onde há potencial de clique.
+// Relevância (tag específica do destino) ainda pesa mais que o boost.
+const RELATED_BOOST_SLUGS = new Set([
+  "roteiro-de-3-dias-em-lisboa-bairros-mirantes-e-batevoltas",
+  "nova-york-em-5-dias-bairros-metro-e-economia",
+  "kyoto-japao-templos-tradicoes-e-a-melhor-epoca",
+  "osaka-comida-de-rua-e-batevoltas-imperdiveis",
+  "buenos-aires-em-4-dias-bairros-tango-e-cambio",
+  "miami-florida-praias-bairros-e-compras-em-4-dias",
+  "sydney-opera-praias-e-blue-mountains-em-5-dias",
+  "johannesburgo-kruger-safari-completo-em-7-dias",
+  "guia-pratico-de-fernando-de-noronha-praias-e-taxas",
+  "maragogi-a-sao-miguel-dos-milagres-roteiro-de-7-dias",
+  "lencois-maranhenses-como-escolher-entre-barreirinhas-atins-e-santo-amaro",
+  "como-usar-esim-em-viagens-internacionais-guia-pratico",
+  "guia-chicago-citypass-vale-a-pena-e-como-economizar",
+]);
+const GENERIC_TAGS = new Set([
+  "viagem", "ecoturismo", "praias", "roteiro", "roteiros", "turismo",
+  "natureza", "dicas de viagem", "roteiro de viagem", "planejamento",
+  "brasil", "aventura", "cultura", "gastronomia", "trilhas", "cachoeiras",
+]);
+
+function normTag(t) {
+  return String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+}
+
+function relatedScore(post, cand) {
+  const postTags = new Set((post?.tags || []).map(normTag));
+  let score = 0;
+  for (const t of cand?.tags || []) {
+    const nt = normTag(t);
+    if (postTags.has(nt)) score += GENERIC_TAGS.has(nt) ? 1 : 4;
+  }
+  if (post?.category?.slug && cand?.category?.slug === post.category.slug) score += 2;
+  if (RELATED_BOOST_SLUGS.has(cand?.slug)) score += 3;
+  return score;
+}
+
 function relatedHtml(post, extraPosts = []) {
   const seen = new Set([post?.slug]);
   const items = [];
@@ -1534,8 +1601,13 @@ function relatedHtml(post, extraPosts = []) {
     items.push(post.related_post);
     seen.add(post.related_post.slug);
   }
-  for (const cand of extraPosts || []) {
-    if (!cand || !cand.slug || seen.has(cand.slug)) continue;
+  // Pool ordenado por relevância (tag/categoria) + boost Tier A; empate
+  // mantém a ordem da API (mais recentes primeiro, sort estável).
+  const ranked = [...(extraPosts || [])]
+    .filter((cand) => cand && cand.slug && !seen.has(cand.slug))
+    .sort((a, b) => relatedScore(post, b) - relatedScore(post, a));
+  for (const cand of ranked) {
+    if (seen.has(cand.slug)) continue;
     seen.add(cand.slug);
     items.push(cand);
     if (items.length >= 3) break;
@@ -1588,7 +1660,7 @@ function shareBarHtml(post, canonical, position = "bottom") {
 async function postPage(request, origin, slug, env = {}) {
   if (String(slug || "").toLowerCase() === GONE_SLUG) return goneResponse();
   // Relacionados não dependem do post: busca em paralelo (API leva 1-3s/chamada).
-  const relatedPromise = fetchPosts(6, 0, { compact: "true" }).catch((e) => {
+  const relatedPromise = fetchPosts(36, 0, { compact: "true" }).catch((e) => {
     console.error("related API falhou:", e);
     return [];
   });
@@ -2091,7 +2163,7 @@ export default {
     if (isGonePostPath(path)) return goneResponse();
 
     // Cache Edge e KV opcional (necessário em *.workers.dev onde caches.default é no-op)
-    const CACHE_VERSION = "v14";
+    const CACHE_VERSION = "v19";
     // KV free: só 1.000 puts/dia. Cache KV só em rotas conhecidas, sem query
     // string (bots/UTM geravam uma chave nova por URL) e com 1 put por página.
     const isKnownRoute = path === "/" || path === "" ||

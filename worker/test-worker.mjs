@@ -1,6 +1,6 @@
 // Harness de teste local do Worker (Node >= 24). Sem dependências.
 // Roda com: node worker/test-worker.mjs  (na raiz do repo)
-import worker, { TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH } from "./worker.js";
+import worker, { TRAVEL_AFFILIATES, DRIVE_INLINE, DRIVE_HASH, THEME_INLINE, THEME_HASH, IMPACT_INLINE, IMPACT_HASH, IMPACT_ORIGIN } from "./worker.js";
 import { AFFILIATE_PROGRAMS, HOTEL_BOOKING_ENABLED, VALID_IATA_CODES, buildAffiliateUrl } from "./affiliates.js";
 
 const SITE = "https://exemplo.workers.dev";
@@ -218,6 +218,8 @@ async function run() {
   check("home thumb 960", home.includes("/960px-Cidades_2.jpg"));
   check("home cache-control", (homeRes.headers.get("Cache-Control") || "").includes("max-age=300"));
   check("home drive inline", home.includes(DRIVE_INLINE));
+  check("home impact inline no head", home.includes(`<script type="text/javascript">${IMPACT_INLINE}</script>`) && home.indexOf(IMPACT_INLINE) < home.indexOf("</head>"));
+  check("home impact unico", (home.match(/utt\.impactcdn\.com/g) || []).length === 1);
   check("home sem drive script estatico no head", !home.includes('<script async data-cmp-ab="2" src='));
   check("home sem widget busca voos", !home.includes("tpemd.com"));
   const homeCsp = homeRes.headers.get("Content-Security-Policy") || "";
@@ -228,6 +230,11 @@ async function run() {
   check("csp connect drive", homeCsp.includes("connect-src 'self' https://emrld.ltd"));
   check("csp sem widget tpemd", !homeCsp.includes("https://tpemd.com"));
   check("csp tema hash", homeCsp.includes(`'${THEME_HASH}'`));
+  const cspTokens = (directive) => (homeCsp.split(";").map((d) => d.trim()).find((d) => d.startsWith(directive + " ")) || "").split(/\s+/);
+  check("csp permite impact script", cspTokens("script-src").some((t) => t === IMPACT_ORIGIN));
+  check("csp connect impact", cspTokens("connect-src").some((t) => t === IMPACT_ORIGIN) && cspTokens("connect-src").some((t) => t === "https://*.impactcdn.com"));
+  check("csp impact hash", homeCsp.includes(`'${IMPACT_HASH}'`));
+  check("csp sem unsafe-inline script", !/script-src[^;]*'unsafe-inline'/.test(homeCsp));
   check("home botao tema", home.includes('<button id="tema"'));
   check("home script tema", home.includes('getElementById("tema")'));
 
@@ -238,6 +245,10 @@ async function run() {
   const tDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(THEME_INLINE));
   const tB64 = btoa(String.fromCharCode(...new Uint8Array(tDigest)));
   check("csp tema hash bate com inline", `sha256-${tB64}` === THEME_HASH);
+
+  const iDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(IMPACT_INLINE));
+  const iB64 = btoa(String.fromCharCode(...new Uint8Array(iDigest)));
+  check("csp impact hash bate com inline", `sha256-${iB64}` === IMPACT_HASH);
 
   // Home mostra só 5 posts (hero + 4 cards) + botão p/ próxima página
   // (busca só 6 na API; sem contagem de restantes p/ não baixar 50 posts)
@@ -317,6 +328,8 @@ async function run() {
   check("post sem aviasales", !post.includes("aviasales.com"));
   check("post sem seguros promo", !post.includes("segurospromo.com.br") && !post.includes("Cotar Seguro com Desconto"));
   check("post leia tambem", post.includes('aria-label="Leia também"') && post.includes("Segunda Rota") && post.includes("/post/segundo-rota/"));
+  check("seo leia tambem 3 cards", (post.match(/Ler artigo completo<\/a>/g) || []).length === 3 && post.includes("/post/terceiro-rota/") && post.includes("/post/quarto-rota/") && !post.includes("/post/quinto-rota/"));
+  check("seo pool relacionados limit36", fetchedApiUrls.some((x) => x.includes("limit=36")));
   check("post sem badge de tag", !post.includes('href="/tag/gramado/'));
 
   // bloco de afiliados: programas bloqueados nunca aparecem mesmo se TRAVEL_AFFILIATES.booking estiver preenchido
@@ -624,6 +637,12 @@ async function run() {
 
   // ===== Fase 4: SEO Técnico, compact=true, Anti-duplicação, Imagens e KV Cache =====
   check("fase4 iata ORD e MDW liberados", VALID_IATA_CODES.has("ORD") && VALID_IATA_CODES.has("MDW"));
+  // Whitelist cobre todos os destinos da fila global (destinations.rs) com
+  // IATA corrigido 28/12/2026; sem isso parseTravelMeta zerava o código.
+  check(
+    "iata whitelist cobre destinos corrigidos",
+    ["MEL", "RAK", "AKL", "ZQN", "OOL", "CAI", "LXR", "ZNZ", "NBO", "MRU", "AMM", "DPS", "HAN", "SAI", "VIE", "BER", "PRG", "DUB", "DBV", "FAO", "SVQ", "YVR", "YUL", "GDN", "HKT"].every((c) => VALID_IATA_CODES.has(c))
+  );
 
   const listUrls = fetchedApiUrls.filter((u) => u.includes("/posts?"));
   check("fase4 home/rss/llms compact=true e sitemap minimal=true", listUrls.length >= 4 && listUrls.every((u) => u.includes("compact=true") || u.includes("minimal=true")) && listUrls.some((u) => u.includes("minimal=true")));
@@ -662,7 +681,7 @@ async function run() {
 
   // Envelhece a entrada KV (passa das 6h frescas) e simula erro 502 da API -> KV-STALE
   for (const [k, v] of [...kvMap.entries()]) {
-    if (k.startsWith("kv:v14:")) {
+    if (k.startsWith("kv:v19:")) {
       const entry = JSON.parse(v);
       entry.ts = Date.now() - 7 * 60 * 60 * 1000;
       kvMap.set(k, JSON.stringify(entry));
@@ -834,6 +853,34 @@ async function run() {
   check("audit API 404 continua 404", nfAuditRes.status === 404);
   globalThis.fetch = origFetchAudit;
 
+  // ===== SEO: "Leia também" ranqueia por tag + boost Tier A e retenta 500 =====
+  const origFetchSeo = globalThis.fetch;
+  let seoPoolCalls = 0;
+  globalThis.fetch = async (input) => {
+    const u2 = String(input);
+    if (u2.includes("/posts/guia-japao-seo")) {
+      return jsonResponse({ ...fakePost(), id: 201, slug: "guia-japao-seo", title: "Guia Japão SEO", tags: ["Japão", "viagem"], related_post: null });
+    }
+    if (u2.includes("/posts?status=published")) {
+      seoPoolCalls++;
+      if (seoPoolCalls === 1) return jsonResponse({ detail: "Erro interno" }, 500); // 500 intermitente da API
+      const cand = (id, slug, title, tags) => ({ ...fakePost(), id, slug, title, tags, related_post: null });
+      return jsonResponse([
+        cand(202, "recente-sem-relacao", "Recente Sem Relação", ["ubatuba"]),
+        cand(203, "kyoto-japao-templos-tradicoes-e-a-melhor-epoca", "Kyoto Tier A", ["kyoto", "japão", "viagem"]),
+        cand(204, "roteiro-de-3-dias-em-lisboa-bairros-mirantes-e-batevoltas", "Lisboa Tier A", ["lisboa", "roteiro"]),
+        cand(205, "outro-sem-relacao", "Outro Sem Relação", ["manaus"]),
+      ]);
+    }
+    return jsonResponse({ error: "not found" }, 404);
+  };
+  const seoHtml = await (await worker.fetch(new Request(SITE + "/post/guia-japao-seo/"), {}, {})).text();
+  globalThis.fetch = origFetchSeo;
+  const seoRel = seoHtml.slice(seoHtml.indexOf('aria-label="Leia também"'));
+  check("seo retry 500 da API", seoPoolCalls >= 2);
+  check("seo leia tambem tier-a primeiro", seoRel.indexOf("Kyoto Tier A") !== -1 && seoRel.indexOf("Kyoto Tier A") < seoRel.indexOf("Lisboa Tier A") && seoRel.indexOf("Lisboa Tier A") < seoRel.indexOf("Recente Sem Relação"));
+  check("seo leia tambem corta em 3", !seoRel.includes("Outro Sem Relação"));
+
   // ===== Item 10: /post/sem-titulo/ = 410 Gone e fora do sitemap =====
   fetchedApiUrls.length = 0;
   const goneRes = await worker.fetch(new Request(SITE + "/post/sem-titulo/"), {}, {});
@@ -852,6 +899,24 @@ async function run() {
   } finally {
     posts.pop();
   }
+
+  // ===== CodeQL 16-19: script inline nao fecha com valor malicioso; unescape 1 passada =====
+  const origFetchXss = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    if (String(input).includes("/posts/xss-slug")) {
+      return jsonResponse({ ...fakePost(), id: 301, slug: "xss-slug", title: "Titulo </script><script>alert(2)</script>", content: "Veja [site](https://exemplo.com/?a=&lt;b) agora." });
+    }
+    return origFetchXss(input, init);
+  };
+  const xssRes = await worker.fetch(new Request(SITE + "/post/xss-slug/"), { GA4_MEASUREMENT_ID: "G-X</script><script>alert(3)</script>", TRAVELPAYOUTS_DRIVE_SRC: "https://exemplo.com/d.js?a=</script>" }, {});
+  const xssHtml = await xssRes.text();
+  globalThis.fetch = origFetchXss;
+  check("codeql pagina xss renderiza 200", xssRes.status === 200 && xssHtml.includes("pSlug"));
+  check("codeql pSlug presente", xssHtml.includes('var pSlug="xss-slug"'));
+  check("codeql titulo json-ld nao fecha script", !xssHtml.includes("alert(2)</script>"));
+  check("codeql ga4 id nao fecha script", !xssHtml.includes("alert(3)</script>"));
+  check("codeql drive src nao fecha script", !xssHtml.includes("a=</script>") && xssHtml.includes("a=\\u003c/script\\u003e"));
+  check("codeql unescape sem duplo decode", xssHtml.includes('href="https://exemplo.com/?a=&amp;lt;b"') && !xssHtml.includes('href="https://exemplo.com/?a=&lt;b"'));
 
   process.exit(failures ? 1 : 0);
 }

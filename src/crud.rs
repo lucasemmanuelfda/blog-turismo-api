@@ -64,7 +64,7 @@ const POST_SELECT_MINIMAL: &str = r#"
 const POST_FROM_JOINS: &str = r#"
     FROM posts p
     LEFT JOIN categories c ON c.id = p.category_id
-    LEFT JOIN posts rp ON rp.id = p.related_post_id
+    LEFT JOIN posts rp ON rp.id = p.related_post_id AND rp.status = 'published'
 "#;
 
 // ---------- App Settings ----------
@@ -425,7 +425,7 @@ async fn find_best_related_id(
         DbPool::Sqlite(p) => {
             sqlx::query_as(
                 "SELECT id, title, slug, keywords, tags, structured_meta, category_id, status, related_post_id \
-                 FROM posts WHERE id != ? ORDER BY id DESC LIMIT 50",
+                 FROM posts WHERE id != ? AND status = 'published' ORDER BY id DESC LIMIT 50",
             )
             .bind(self_id)
             .fetch_all(p)
@@ -434,7 +434,7 @@ async fn find_best_related_id(
         DbPool::Postgres(p) => {
             sqlx::query_as(
                 "SELECT id, title, slug, keywords, tags, structured_meta, category_id, status, related_post_id \
-                 FROM posts WHERE id != $1 ORDER BY id DESC LIMIT 50",
+                 FROM posts WHERE id != $1 AND status = 'published' ORDER BY id DESC LIMIT 50",
             )
             .persistent(false)
             .bind(self_id)
@@ -1270,7 +1270,7 @@ pub async fn backfill_related_posts(pool: &DbPool) -> Result<u64, sqlx::Error> {
         let mut best: Option<((i64, i32, i32, i32), i32)> = None;
 
         for c in posts.iter().rev() {
-            if c.id == post.id {
+            if c.id == post.id || c.status != "published" {
                 continue;
             }
             let c_words = &words_map[&c.id];
@@ -1317,13 +1317,13 @@ pub async fn cleanup_stale_drafts(pool: &DbPool, older_than_days: i64) -> Result
     let cutoff = utcnow() - chrono::Duration::days(older_than_days);
     let ids: Vec<i32> = match pool {
         DbPool::Sqlite(p) => {
-            sqlx::query_scalar("SELECT id FROM posts WHERE status = 'draft' AND created_at < ?")
+            sqlx::query_scalar("SELECT id FROM posts WHERE status = 'draft' AND published_at IS NULL AND created_at < ?")
                 .bind(cutoff)
                 .fetch_all(p)
                 .await?
         }
         DbPool::Postgres(p) => {
-            sqlx::query_scalar("SELECT id FROM posts WHERE status = 'draft' AND created_at < $1")
+            sqlx::query_scalar("SELECT id FROM posts WHERE status = 'draft' AND published_at IS NULL AND created_at < $1")
                 .persistent(false)
                 .bind(cutoff)
                 .fetch_all(p)
@@ -1375,6 +1375,29 @@ pub async fn count_posts_by_status(pool: &DbPool) -> Result<HashMap<String, i64>
         }
     };
     Ok(rows.into_iter().collect())
+}
+
+/// Drafts que nunca foram publicados (falha de geracao). Post arquivado
+/// (draft com published_at, ex.: redundante removido com 301) nao conta:
+/// nao e problema de saude do blog.
+pub async fn count_never_published_drafts(pool: &DbPool) -> Result<i64, sqlx::Error> {
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM posts WHERE status = 'draft' AND published_at IS NULL",
+            )
+            .fetch_one(p)
+            .await
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query_scalar(
+                "SELECT COUNT(*)::BIGINT FROM posts WHERE status = 'draft' AND published_at IS NULL",
+            )
+            .persistent(false)
+            .fetch_one(p)
+            .await
+        }
+    }
 }
 
 pub async fn count_queue_by_status(pool: &DbPool) -> Result<HashMap<String, i64>, sqlx::Error> {
