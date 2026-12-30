@@ -7,10 +7,6 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 
 ## A fazer
 
-- [ ] Prevenção de reincidência de temas repetidos na geração
-  (checagem pós-geração, motivo em auto-`skipped` da fila) — spec 0002,
-  fora do escopo da remoção.
-
 - [ ] Triar os alertas CodeQL restantes (17 abertos; maioria parece
   ruído em código de teste) — fechar com justificativa ou corrigir.
 - [ ] Confirmar logs sem erro 500 após a troca de porta da
@@ -38,6 +34,12 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 - Inventar link, preço, avaliação ou qualquer dado não verificado.
 
 ## Feito
+
+- [x] Prevenção de reincidência de temas repetidos na geração: trava
+  central em todas as rotas (HTTP e CLI) comparando tema e título gerado
+  com posts publicados/agendados/rascunho e com a fila de temas; repetido
+  é pulado (`skipped`, motivo no log/painel) e o próximo tema é tentado.
+  Teste cobre o par de praias do Nordeste publicado em 30/12/2026.
 
 - [x] Posts de temas repetidos arquivados com redirect 301 (spec
   [0002](specs/0002-posts-redundantes.md), PRs #45/#46): 114 redundantes
