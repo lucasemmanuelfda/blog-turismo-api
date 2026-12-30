@@ -40,7 +40,7 @@ concurrency:
 jobs:
   atualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
     defaults:
@@ -101,7 +101,7 @@ jobs:
           # status=published, pois publish=true) conta como geração ok.
           # Qualquer outro HTTP (401/404/422/5xx/000) derruba o workflow e
           # dispara o job alertar-falha — nada de "verde sem post novo".
-          code=$(curl -sS --connect-timeout 10 --max-time 240 --proto-redir =https \
+          code=$(curl -sS --connect-timeout 10 --max-time 600 --proto-redir =https \
             -o /tmp/gen-hourly.json -w "%{http_code}" -X POST "$API_URL/generate/hourly?publish=true" \
             -H "Authorization: Bearer $ADMIN_KEY" \
             -H "Content-Type: application/json" || true)
@@ -132,11 +132,12 @@ jobs:
           # de posts (id/slug/title) conta como ok. A API pode responder 200
           # com [] quando todos os temas são pulados/falham — isso também
           # derruba o workflow em vez de passar verde sem gerar nada.
-          # Timeout de 240s igual à janela hourly: gerar 1 artigo (IA +
+          # Timeout de 600s: a API tenta tema após tema até publicar (teto de
+          # 6 tentativas/8 min no servidor); gerar 1 artigo (IA +
           # imagens) já levou 131s em 28/12/2026 e estourou os 120s
           # antigos (HTTP 000, issue #28), perdendo a geração do dia.
           for n in 1 2; do
-            code=$(curl -sS --connect-timeout 10 --max-time 240 --proto-redir =https \
+            code=$(curl -sS --connect-timeout 10 --max-time 600 --proto-redir =https \
               -o "/tmp/gen-$n.json" -w "%{http_code}" -X POST "$API_URL/generate/daily?count=1&publish=true" \
               -H "Authorization: Bearer $ADMIN_KEY" \
               -H "Content-Type: application/json" || true)
@@ -148,7 +149,7 @@ jobs:
               cat "/tmp/gen-$n.json" || true
               exit 1
             fi
-            if ! jq -e 'type=="array" and length>=1 and (.[0].id|type)=="number" and (.[0].slug|type)=="string" and (.[0].slug|length)>0 and .[0].slug!="sem-titulo" and (.[0].title|type)=="string" and (.[0].title|length)>0' "/tmp/gen-$n.json" > /dev/null; then
+            if ! jq -e 'type=="array" and length>=1 and (.[0].id|type)=="number" and (.[0].slug|type)=="string" and (.[0].slug|length)>0 and .[0].slug!="sem-titulo" and (.[0].title|type)=="string" and (.[0].title|length)>0 and (.[0].status=="scheduled" or .[0].status=="published")' "/tmp/gen-$n.json" > /dev/null; then
               echo "::error::Geração diária #$n retornou HTTP $code sem JSON mínimo válido (array com id/slug/title)"
               cat "/tmp/gen-$n.json" || true
               exit 1
