@@ -1012,7 +1012,7 @@ async fn postgres_live_migration_rls_and_crud() {
 
     let added = seed_topic_queue(&pool).await.expect("seed queue");
     assert!(added > 0 || crud::count_queue_by_status(&pool).await.unwrap().values().sum::<i64>() > 0);
-    let next = blog_turismo_api::services::destinations::pick_next_topic(&pool, false)
+    let next = blog_turismo_api::services::destinations::pick_next_topic(&pool, false, &[])
         .await
         .expect("pick next");
     assert!(next.is_some());
@@ -1422,4 +1422,179 @@ async fn duplicate_guard_covers_posts_scheduled_and_queue() {
     .await
     .unwrap()
     .is_none());
+}
+
+#[tokio::test]
+async fn hourly_tenta_ate_publicar_e_respeita_teto() {
+    // Mock: primária sempre fora; reserva falha na 1ª chamada de geração e
+    // depois entrega artigo válido. Tema 1 morre na IA, tema 2 publica na
+    // MESMA janela (não espera o próximo horário).
+    let fallback_calls = Arc::new(AtomicUsize::new(0));
+    let f_cnt = fallback_calls.clone();
+    let ok_content = json!({
+        "title": "Guia Completo de Lisboa.",
+        "meta_title": "Guia Lisboa",
+        "meta_description": "desc",
+        "summary": "Resumo prático de Lisboa.",
+        "content": format!("## O que fazer\n\n{}", "Lisboa tem bairros históricos e mirantes incríveis. ".repeat(20)),
+        "keywords": ["lisboa", "portugal"],
+        "tags": ["lisboa", "europa"],
+        "facts": {"melhor_epoca": "primavera"}
+    })
+    .to_string();
+    let mock_router = Router::new()
+        .route(
+            "/primary/chat/completions",
+            post(|| async { (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"}))) }),
+        )
+        .route(
+            "/fallback/chat/completions",
+            post(move || {
+                let c = f_cnt.clone();
+                let content = ok_content.clone();
+                async move {
+                    // 3 retries da reserva no tema 1, sucesso no tema 2.
+                    if c.fetch_add(1, Ordering::SeqCst) < 3 {
+                        (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})))
+                    } else {
+                        (
+                            StatusCode::OK,
+                            Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": content}}]})),
+                        )
+                    }
+                }
+            }),
+        )
+        .route("/empty", get(|| async { (StatusCode::NOT_FOUND, "") }))
+        .route(
+            "/wikimedia",
+            get(|| async {
+                Json(json!({"query": {"pages": {"1": {
+                    "index": 1,
+                    "title": "File:Lisboa vista do mirante.jpg",
+                    "imageinfo": [{
+                        "thumburl": "https://upload.wikimedia.org/wikipedia/commons/thumb/lisboa-vista.jpg/1200px-lisboa-vista.jpg",
+                        "mime": "image/jpeg",
+                        "width": 2400,
+                        "height": 1600,
+                        "extmetadata": {
+                            "Artist": {"value": "Autor Teste"},
+                            "LicenseShortName": {"value": "CC BY-SA 4.0"}
+                        }
+                    }]
+                }}}}))
+            }),
+        );
+    let base = spawn_mock_server(mock_router).await;
+    let mut settings = default_settings();
+    settings.wikimedia_api_url = format!("{base}/wikimedia");
+    settings.ai_base_url = format!("{base}/primary");
+    settings.ai_api_key = "k".into();
+    settings.ai_model = "m".into();
+    settings.ai_fallback_base_url = format!("{base}/fallback");
+    settings.ai_fallback_api_key = "k".into();
+    settings.ai_fallback_model = "fbm".into();
+
+    let pool = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool).await.unwrap();
+    let http = reqwest::Client::new();
+    let ai = AiService::from_settings(http.clone(), &settings)
+        .with_retry_delay_ms(0)
+        .with_research_endpoints(ResearchEndpoints {
+            wiki_pt_base: format!("{base}/empty"),
+            wiki_en_base: format!("{base}/empty"),
+            wikidata_base: format!("{base}/empty"),
+            nominatim_base: format!("{base}/empty"),
+            pubmed_base: format!("{base}/empty"),
+            news_api_base: format!("{base}/empty"),
+        });
+    let state = AppState::new(pool.clone(), settings.clone()).with_ai(ai);
+    let app = build_router(state.clone());
+
+    let (st, _, body) = send(&app, "POST", "/generate/hourly?publish=true", Some("teste123"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let generated: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(generated["status"], "published", "{body}");
+
+    // Repetido na frente da fila: pula e publica o próximo na mesma janela.
+    let pool2 = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool2).await.unwrap();
+    crud::create_post(
+        &pool2,
+        &PostCreate {
+            title: "Roteiro completo em Bonito MS: flutuação e grutas".into(),
+            summary: "Resumo".into(),
+            content: "## Bonito\n\nTexto.".into(),
+            cover_image: None,
+            status: PostStatus::Published,
+            scheduled_at: None,
+            keywords: vec![],
+            tags: vec![],
+            kit_recommendations: vec![],
+            travel_meta: TravelMeta::default(),
+            structured_meta: StructuredMeta::default(),
+            meta_title: String::new(),
+            meta_description: String::new(),
+            category_id: None,
+            related_post_id: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ai2 = AiService::from_settings(http.clone(), &settings)
+        .with_retry_delay_ms(0)
+        .with_research_endpoints(ResearchEndpoints {
+            wiki_pt_base: format!("{base}/empty"),
+            wiki_en_base: format!("{base}/empty"),
+            wikidata_base: format!("{base}/empty"),
+            nominatim_base: format!("{base}/empty"),
+            pubmed_base: format!("{base}/empty"),
+            news_api_base: format!("{base}/empty"),
+        });
+    let state2 = AppState::new(pool2, settings.clone()).with_ai(ai2);
+    let app2 = build_router(state2.clone());
+    let (st, _, body) = send(&app2, "POST", "/generate/hourly?publish=true", Some("teste123"), None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["status"], "published");
+    let queue = crud::count_queue_by_status(&state2.db).await.unwrap();
+    assert!(queue.get("skipped").copied().unwrap_or(0) >= 1, "{queue:?}");
+
+    // Tudo falhando: para no teto (6 temas), erro visível, sem loop infinito.
+    let primary_calls = Arc::new(AtomicUsize::new(0));
+    let p_cnt = primary_calls.clone();
+    let down_router = Router::new()
+        .route(
+            "/primary/chat/completions",
+            post(move || {
+                let c = p_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error": "down"})))
+                }
+            }),
+        )
+        .route("/empty", get(|| async { (StatusCode::NOT_FOUND, "") }));
+    let down_base = spawn_mock_server(down_router).await;
+    let mut down_settings = default_settings();
+    down_settings.ai_base_url = format!("{down_base}/primary");
+    down_settings.ai_api_key = "k".into();
+    down_settings.ai_model = "m".into();
+    let pool3 = db::connect("sqlite::memory:").await.unwrap();
+    db::migrate(&pool3).await.unwrap();
+    let down_ai = AiService::from_settings(http, &down_settings)
+        .with_retry_delay_ms(0)
+        .with_research_endpoints(ResearchEndpoints {
+            wiki_pt_base: format!("{down_base}/empty"),
+            wiki_en_base: format!("{down_base}/empty"),
+            wikidata_base: format!("{down_base}/empty"),
+            nominatim_base: format!("{down_base}/empty"),
+            pubmed_base: format!("{down_base}/empty"),
+            news_api_base: format!("{down_base}/empty"),
+        });
+    let state3 = AppState::new(pool3, down_settings).with_ai(down_ai);
+    let app3 = build_router(state3);
+    let (st, _, body) = send(&app3, "POST", "/generate/hourly?publish=true", Some("teste123"), None).await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{body}");
+    // 6 temas x 3 retries da primária = teto respeitado.
+    assert_eq!(primary_calls.load(Ordering::SeqCst), 18);
 }

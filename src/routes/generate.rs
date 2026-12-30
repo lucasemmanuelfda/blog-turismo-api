@@ -3,6 +3,8 @@ use axum::{
     http::{HeaderMap, StatusCode},
     Json,
 };
+use std::time::Instant;
+
 use chrono::{Duration, NaiveDateTime};
 use serde::Deserialize;
 use serde_json::json;
@@ -391,33 +393,60 @@ fn default_true() -> bool {
     true
 }
 
-pub async fn generate_hourly(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    ApiQuery(query): ApiQuery<HourlyQuery>,
-) -> Result<Json<PostRead>, AppError> {
-    require_admin(&headers, &state.settings)?;
-    if !state.ai.available() {
-        return Err(AppError::service_unavailable(
-            "Geração de conteúdo não configurada.",
-        ));
-    }
+/// Teto por janela de geração: tenta tema após tema até publicar, mas sem
+/// loop infinito nem custo de IA sem limite. 6 temas e não começar uma nova
+/// tentativa depois de 8 min (o workflow espera 600s por chamada).
+pub const MAX_GENERATION_ATTEMPTS: usize = 6;
+pub const GENERATION_BUDGET_SECS: u64 = 480;
 
-    // A topic held by the duplicate guard is skipped (not failed) and the
-    // next queued topic is tried in the same window, up to a small cap so a
-    // run of duplicate titles cannot burn unbounded AI calls.
-    let mut skipped_duplicates = 0usize;
+fn budget_exhausted(start: Instant, attempts: usize) -> bool {
+    attempts >= MAX_GENERATION_ATTEMPTS
+        || (attempts > 0 && start.elapsed().as_secs() >= GENERATION_BUDGET_SECS)
+}
+
+/// Gera 1 post da fila tentando até publicar (publish=true) ou gerar
+/// rascunho válido (publish=false) DENTRO da mesma janela: tema repetido,
+/// fallback genérico, rascunho barrado no validador e falha transitória de
+/// IA não encerram a janela — o próximo tema da fila é tentado na hora.
+/// Só desiste no teto de tentativas/tempo, com erro visível (nunca sucesso
+/// silencioso sem post). Temas já tentados são excluídos da janela para a
+/// falha transitória (que volta a 'pending') não ser repescada em loop.
+pub async fn generate_from_queue(state: &AppState, publish: bool) -> Result<PostRead, AppError> {
+    generate_from_queue_budget(state, publish, Instant::now(), 0).await
+}
+
+async fn generate_from_queue_budget(
+    state: &AppState,
+    publish: bool,
+    start: Instant,
+    attempts_start: usize,
+) -> Result<PostRead, AppError> {
+    let mut attempts = attempts_start;
+    let mut tried_ids: Vec<i32> = Vec::new();
+    let mut last_reason = String::from("nenhum tema tentado");
+
     loop {
-        let mut item = pick_next_topic(&state.db, true).await?;
+        if budget_exhausted(start, attempts) {
+            let msg = format!(
+                "Janela de geração esgotou {attempts} tentativas sem publicar. Último motivo: {last_reason}"
+            );
+            register_generation(state, false, &msg).await;
+            return Err(AppError::bad_gateway(msg));
+        }
+        let mut item = pick_next_topic(&state.db, true, &tried_ids).await?;
         if item.is_none() {
             seed_topic_queue(&state.db).await?;
-            item = pick_next_topic(&state.db, true).await?;
+            item = pick_next_topic(&state.db, true, &tried_ids).await?;
         }
         let Some(item) = item else {
-            return Err(AppError::service_unavailable(
-                "Fila de temas vazia: nenhum tema pendente para gerar.",
-            ));
+            let msg = format!(
+                "Fila de temas sem candidato válido nesta janela ({attempts} tentativas). Último motivo: {last_reason}"
+            );
+            register_generation(state, false, &msg).await;
+            return Err(AppError::service_unavailable(msg));
         };
+        attempts += 1;
+        tried_ids.push(item.id);
 
         let tmeta = TravelMeta {
             is_international: item.is_international,
@@ -426,7 +455,7 @@ pub async fn generate_hourly(
         };
 
         match generate_and_persist_post(
-            &state,
+            state,
             PersistPostOptions {
                 topic: &item.topic,
                 category_name: None,
@@ -443,99 +472,86 @@ pub async fn generate_hourly(
         {
             Ok(mut post) => {
                 if is_fallback_content(&post.content) {
-                    // Clean up dead fallback draft so it doesn't accumulate and trip /health/blog.
                     let _ = crud::delete_post(&state.db, post.id).await;
-                    // Count the attempt; after MAX_TOPIC_ATTEMPTS the topic is
-                    // retired as 'failed' instead of blocking the queue forever.
                     let outcome = record_topic_failure(&state.db, item.id).await?;
-                    let msg = match outcome {
-                        Some((attempts, true)) => format!(
-                            "IA caiu no conteúdo genérico (fallback); tema aposentado após {attempts} tentativas."
+                    last_reason = match outcome {
+                        Some((n, true)) => format!(
+                            "IA caiu no conteúdo genérico; tema '{}' aposentado após {n} tentativas",
+                            item.topic
                         ),
-                        Some((attempts, false)) => format!(
-                            "IA caiu no conteúdo genérico (fallback); tema mantido na fila (tentativa {attempts})."
+                        Some((n, false)) => format!(
+                            "IA caiu no conteúdo genérico no tema '{}' (tentativa {n})",
+                            item.topic
                         ),
-                        None => "IA caiu no conteúdo genérico (fallback).".to_string(),
+                        None => format!("IA caiu no conteúdo genérico no tema '{}'", item.topic),
                     };
-                    register_generation(&state, false, &msg).await;
-                    return Err(AppError::bad_gateway(msg));
+                    tracing::warn!(reason = %last_reason, attempts, "Tentando próximo tema na mesma janela");
+                    continue;
                 }
-                // Autofix + validate before publishing: blocking issues keep the
-                // post as draft (topic still consumed, post awaits review).
-                let (_actions, validation) =
-                    autofix_and_validate_post(&state.db, &mut post).await?;
-                if query.publish && !is_publishable(&validation) {
+                let (_actions, validation) = autofix_and_validate_post(&state.db, &mut post).await?;
+                if publish && !is_publishable(&validation) {
+                    // Rascunho barrado não conta como post da janela: tema
+                    // consumido, rascunho fica para revisão e o próximo
+                    // tema é tentado agora, não no próximo horário.
                     let issues = publish_blocking_issues(&validation);
                     mark_topic_generated(&state.db, item.id, post.id).await?;
-                    register_generation(
-                        &state,
-                        false,
-                        &format!(
-                            "post salvo como rascunho (validação): {} — {}",
-                            post.slug,
-                            issues.join("; ")
-                        ),
-                    )
-                    .await;
-                    return Ok(Json(post));
+                    last_reason = format!(
+                        "post '{}' barrado na validação: {}",
+                        post.slug,
+                        issues.join("; ")
+                    );
+                    tracing::warn!(reason = %last_reason, attempts, "Tentando próximo tema na mesma janela");
+                    continue;
                 }
-                let final_post = if query.publish {
-                    crud::publish_post(&state.db, post.id)
-                        .await?
-                        .unwrap_or(post)
+                let final_post = if publish {
+                    crud::publish_post(&state.db, post.id).await?.unwrap_or(post)
                 } else {
                     post
                 };
                 mark_topic_generated(&state.db, item.id, final_post.id).await?;
                 register_generation(
-                    &state,
+                    state,
                     true,
                     &format!(
-                        "{}: {}",
-                        if query.publish {
-                            "post publicado"
-                        } else {
-                            "post gerado (rascunho)"
-                        },
+                        "{} após {attempts} tentativa(s): {}",
+                        if publish { "post publicado" } else { "post gerado (rascunho)" },
                         final_post.slug
                     ),
                 )
                 .await;
-                return Ok(Json(final_post));
+                return Ok(final_post);
             }
             Err(AppError::Conflict(reason)) => {
-                // Duplicate topic/title: retire as 'skipped' with the reason
-                // in the log/panel detail, then try the next queued topic.
                 mark_topic_skipped(&state.db, item.id).await?;
-                skipped_duplicates += 1;
-                tracing::warn!(topic = %item.topic, reason = %reason, "Tema da fila pulado por repetido");
-                if skipped_duplicates >= 3 {
-                    register_generation(&state, false, &reason).await;
-                    return Err(AppError::conflict(reason));
-                }
+                last_reason = reason;
+                tracing::warn!(topic = %item.topic, reason = %last_reason, attempts, "Tema repetido pulado; tentando próximo na mesma janela");
             }
             Err(err) => {
-                // Transient failure returns the claimed topic to 'pending' for
-                // the next cron window, counting the attempt; after
-                // MAX_TOPIC_ATTEMPTS it is retired as 'failed'.
                 let outcome = record_topic_failure(&state.db, item.id).await.ok().flatten();
                 let suffix = match outcome {
-                    Some((attempts, true)) => {
-                        format!(" (tema aposentado após {attempts} tentativas)")
-                    }
-                    Some((attempts, false)) => format!(" (tentativa {attempts})"),
+                    Some((n, true)) => format!(" (tema aposentado após {n} tentativas)"),
+                    Some((n, false)) => format!(" (tentativa {n})"),
                     None => String::new(),
                 };
-                register_generation(
-                    &state,
-                    false,
-                    &format!("{}: {err}{suffix}", item.topic),
-                )
-                .await;
-                return Err(AppError::bad_gateway("Falha ao gerar artigo horário."));
+                last_reason = format!("{}: {err}{suffix}", item.topic);
+                tracing::warn!(reason = %last_reason, attempts, "Falha transitória; tentando próximo tema na mesma janela");
             }
         }
     }
+}
+
+pub async fn generate_hourly(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiQuery(query): ApiQuery<HourlyQuery>,
+) -> Result<Json<PostRead>, AppError> {
+    require_admin(&headers, &state.settings)?;
+    if !state.ai.available() {
+        return Err(AppError::service_unavailable(
+            "Geração de conteúdo não configurada.",
+        ));
+    }
+    Ok(Json(generate_from_queue(&state, query.publish).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -561,50 +577,45 @@ pub async fn generate_daily(
     let limit = query
         .count
         .unwrap_or(state.settings.max_posts_per_day)
-        .min(state.settings.max_posts_per_day);
+        .min(state.settings.max_posts_per_day)
+        .max(1);
     let now = utcnow();
+    let start = Instant::now();
+    let mut attempts = 0usize;
+    let mut last_reason = String::from("nenhum candidato tentado");
+    let mut selected: Vec<String> = Vec::new();
+    let mut posts = Vec::new();
 
-    let mut valid_topics = Vec::new();
+    // Tenta candidato após candidato até completar o lote: repetido,
+    // fallback, rascunho barrado e falha de IA não encerram a janela.
     for candidate in topics {
+        if posts.len() >= limit || budget_exhausted(start, attempts) {
+            break;
+        }
         let trimmed = candidate.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some(existing) = find_duplicate_topic(&state.db, trimmed, None).await? {
-            tracing::info!(
-                topic = trimmed,
-                existing = %existing,
-                "Topico diario pulado por repetido"
-            );
+            last_reason = format!("tema diário repetido '{trimmed}': já existe {existing}");
+            tracing::info!(reason = %last_reason, "Pulando para o próximo candidato");
             continue;
         }
-        // Two paraphrases in the same batch must not both be selected:
-        // neither is in the DB yet when the batch is chosen.
-        if let Some(existing) = find_cannibalizing_in_topics(&valid_topics, trimmed, 0.60) {
-            tracing::info!(
-                topic = trimmed,
-                existing = %existing,
-                "Topico diario pulado: repetido dentro do lote"
-            );
+        if let Some(existing) = find_cannibalizing_in_topics(&selected, trimmed, 0.60) {
+            last_reason = format!("tema diário repetido no lote '{trimmed}': já selecionado '{existing}'");
             continue;
         }
-        valid_topics.push(trimmed.to_string());
-        if valid_topics.len() >= limit {
-            break;
-        }
-    }
-
-    let mut posts = Vec::new();
-    for (i, topic) in valid_topics.into_iter().enumerate() {
+        selected.push(trimmed.to_string());
+        attempts += 1;
         let scheduled_at = if query.publish {
-            Some(now + Duration::hours(24 + (i as i64) * 6))
+            Some(now + Duration::hours(24 + (posts.len() as i64) * 6))
         } else {
             None
         };
         match generate_and_persist_post(
             &state,
             PersistPostOptions {
-                topic: &topic,
+                topic: trimmed,
                 category_name: None,
                 scheduled_at,
                 provider: "auto",
@@ -617,9 +628,55 @@ pub async fn generate_daily(
         )
         .await
         {
-            Ok(p) => posts.push(p),
-            Err(e) => tracing::warn!(topic = %topic, error = %e, "Falha ao gerar post diário"),
+            Ok(post) => {
+                if is_fallback_content(&post.content) {
+                    let _ = crud::delete_post(&state.db, post.id).await;
+                    last_reason = format!("IA caiu no conteúdo genérico no tema '{trimmed}'");
+                    continue;
+                }
+                if query.publish && post.status != PostStatus::Scheduled {
+                    last_reason = format!(
+                        "post '{}' não ficou agendado (validação); tentando próximo tema",
+                        post.slug
+                    );
+                    continue;
+                }
+                posts.push(post);
+            }
+            Err(e) => {
+                last_reason = format!("{trimmed}: {e}");
+                tracing::warn!(reason = %last_reason, attempts, "Tentando próximo candidato na mesma janela");
+            }
         }
     }
+
+    // Candidatos do dia esgotados sem completar: a fila global de destinos
+    // é a rota segura que já existe — gera dela em vez de desistir.
+    while posts.len() < limit && !budget_exhausted(start, attempts) {
+        attempts += 1;
+        match generate_from_queue_budget(&state, query.publish, start, attempts).await {
+            Ok(post) => posts.push(post),
+            Err(e) => {
+                last_reason = e.to_string();
+                break;
+            }
+        }
+    }
+
+    if posts.len() < limit {
+        let msg = format!(
+            "Geração diária não completou: {}/{} posts após {attempts} tentativas. Último motivo: {last_reason}",
+            posts.len(),
+            limit
+        );
+        register_generation(&state, false, &msg).await;
+        return Err(AppError::bad_gateway(msg));
+    }
+    register_generation(
+        &state,
+        true,
+        &format!("geração diária: {} post(s) após {attempts} tentativa(s)", posts.len()),
+    )
+    .await;
     Ok(Json(posts))
 }

@@ -544,6 +544,7 @@ async fn sweep_queue(pool: &DbPool) -> Result<(), sqlx::Error> {
 pub async fn pick_next_topic(
     pool: &DbPool,
     skip_cannibalizing: bool,
+    exclude_ids: &[i32],
 ) -> Result<Option<TopicQueueRow>, sqlx::Error> {
     sweep_queue(pool).await?;
     let last_region = last_generated_region(pool).await?;
@@ -563,6 +564,9 @@ pub async fn pick_next_topic(
         let region = REGION_ORDER[(start_idx + offset) % REGION_ORDER.len()];
         let candidates = pending_for_region(pool, region).await?;
         for item in candidates {
+            if exclude_ids.contains(&item.id) {
+                continue;
+            }
             if skip_cannibalizing {
                 if let Some(existing) =
                     crate::services::cannibalization::find_cannibalizing_in_rows(
@@ -588,6 +592,9 @@ pub async fn pick_next_topic(
     }
 
     for item in pending_any(pool).await? {
+        if exclude_ids.contains(&item.id) {
+            continue;
+        }
         if skip_cannibalizing {
             if let Some(existing) =
                 crate::services::cannibalization::find_cannibalizing_in_rows(
