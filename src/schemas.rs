@@ -78,6 +78,35 @@ pub struct TravelMeta {
     pub offer_links: HashMap<String, String>,
 }
 
+impl TravelMeta {
+    /// Programas padrão já verificados na conta (ativação de 28/12/2026):
+    /// Aviasales quando há aeroporto-âncora e Airalo em destino
+    /// internacional. Klook/Yesim/Compensair são curadoria por post e
+    /// nunca entram aqui; hotel segue desligado. Sem âncora (sem IATA e
+    /// nacional) o post fica sem programa, como na ativação original.
+    /// Retorna true se preencheu algo (não sobrescreve lista existente).
+    pub fn fill_default_programs(&mut self, verified_at: &str) -> bool {
+        if !self.verified_programs.is_empty() {
+            return false;
+        }
+        let mut programs = Vec::new();
+        if !self.iata_code.trim().is_empty() {
+            programs.push("aviasales".to_string());
+        }
+        if self.is_international {
+            programs.push("airalo".to_string());
+        }
+        if programs.is_empty() {
+            return false;
+        }
+        self.verified_programs = programs;
+        if self.verified_at.is_none() {
+            self.verified_at = Some(verified_at.to_string());
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredMeta {
     #[serde(default)]

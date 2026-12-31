@@ -137,6 +137,34 @@ pub const GLOBAL_DESTINATIONS: &[(&str, &str, &str, &str, bool, &str)] = &[
     ("Gold Coast e Grande Barreira de Corais na Austrália", "Gold Coast", "Austrália", "oceania", true, "OOL"),
 ];
 
+/// (is_international, iata_code) do catálogo para destino+país exatos.
+/// A fila gravada pode ter IATA antigo (ex.: Auckland=SYD); o catálogo
+/// atual vence na hora de gerar.
+pub fn catalog_travel_meta(destination: &str, country: &str) -> Option<(bool, &'static str)> {
+    GLOBAL_DESTINATIONS
+        .iter()
+        .find(|(_, d, c, _, _, _)| {
+            norm_text(d) == norm_text(destination) && norm_text(c) == norm_text(country)
+        })
+        .map(|(_, _, _, _, is_intl, iata)| (*is_intl, *iata))
+}
+
+/// Idem pelo slug do post, só quando o slug começa pelo nome do destino
+/// (ex.: "auckland-nova-zelandia-..."), para corrigir post já publicado
+/// sem programa. Destino mais longo vence (Chapada Diamantina > Chapada
+/// dos Veadeiros não colidem, mas o critério evita prefixo curto errado).
+pub fn catalog_travel_meta_for_slug(slug: &str) -> Option<(bool, &'static str)> {
+    let slug_norm = norm_text(&slug.replace('-', " "));
+    GLOBAL_DESTINATIONS
+        .iter()
+        .filter(|(_, d, _, _, _, _)| {
+            let dest = norm_text(d);
+            slug_norm == dest || slug_norm.starts_with(&format!("{dest} "))
+        })
+        .max_by_key(|(_, d, _, _, _, _)| norm_text(d).len())
+        .map(|(_, _, _, _, is_intl, iata)| (*is_intl, *iata))
+}
+
 pub fn canonical_topic_key(text: &str) -> String {
     let s = norm_text(text);
     s.chars().take(190).collect::<String>().trim().to_string()

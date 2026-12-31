@@ -7,14 +7,14 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 
 ## A fazer
 
-- [ ] Triar os alertas CodeQL restantes (17 abertos; maioria parece
-  ruído em código de teste) — fechar com justificativa ou corrigir.
+- [ ] Triar os alertas CodeQL restantes (2 abertos após a triagem de
+  30/12/2026) — fechar com justificativa ou corrigir.
 - [ ] Confirmar logs sem erro 500 após a troca de porta da
   `DATABASE_URL`; confirmado, exigir SSL obrigatório no banco (Supabase).
 - [ ] Lotes de imagens antigas erradas nos posts: trocar por imagem
   correta com crédito, licença e texto alternativo em pt-BR.
 - [ ] Preencher `structured_meta` a partir do conteúdo já publicado.
-- [ ] Avaliar os PRs do Dependabot #15, #16 e #18, um por vez
+- [ ] Avaliar os PRs do Dependabot #15, #16, #50 e #51, um por vez
   (#16, sqlx, fecha a CVE-2023-49092 do `rsa`).
 
 ## Bloqueado 🔒
@@ -34,6 +34,12 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 - Inventar link, preço, avaliação ou qualquer dado não verificado.
 
 ## Feito
+
+- [x] Geração nova nasce com os programas de afiliado padrão verificados
+  (Aviasales com aeroporto-âncora, Airalo internacional; curadoria por
+  post intacta) e IATA vindo do catálogo atual, não da linha antiga da
+  fila. Self-audit diário ativa quem já publicou sem programa e corrige
+  o IATA pelo destino do slug. Antes: 22/111 publicados sem programa.
 
 - [x] Prevenção de reincidência de temas repetidos na geração: trava
   central em todas as rotas (HTTP e CLI) comparando tema e título gerado

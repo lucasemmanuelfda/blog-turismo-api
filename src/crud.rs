@@ -714,6 +714,35 @@ pub async fn set_post_category_id(
     Ok(())
 }
 
+pub async fn set_post_travel_meta(
+    pool: &DbPool,
+    post_id: i32,
+    travel_meta: &crate::schemas::TravelMeta,
+) -> Result<(), sqlx::Error> {
+    let now = utcnow();
+    let travel_json = serde_json::to_string(travel_meta).unwrap_or_else(|_| "{}".to_string());
+    match pool {
+        DbPool::Sqlite(p) => {
+            sqlx::query("UPDATE posts SET travel_meta = ?, updated_at = ? WHERE id = ?")
+                .bind(&travel_json)
+                .bind(now)
+                .bind(post_id)
+                .execute(p)
+                .await?;
+        }
+        DbPool::Postgres(p) => {
+            sqlx::query("UPDATE posts SET travel_meta = $1, updated_at = $2 WHERE id = $3")
+                .persistent(false)
+                .bind(&travel_json)
+                .bind(now)
+                .bind(post_id)
+                .execute(p)
+                .await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn set_post_related_id(
     pool: &DbPool,
     post_id: i32,
