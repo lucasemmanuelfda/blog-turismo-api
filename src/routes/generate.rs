@@ -22,8 +22,8 @@ use crate::{
             find_cannibalizing_in_topics, find_cannibalizing_post, find_duplicate_topic,
         },
         destinations::{
-            mark_topic_generated, mark_topic_skipped, pick_next_topic, record_topic_failure,
-            seed_topic_queue,
+            catalog_travel_meta, mark_topic_generated, mark_topic_skipped, pick_next_topic,
+            record_topic_failure, seed_topic_queue,
         },
         images::{add_attribution, image_urls, insert_images},
         memory,
@@ -164,7 +164,11 @@ pub async fn generate_and_persist_post(
         tracing::info!(topic = topic, actions = ?fix_actions, "Autofix aplicado antes de persistir");
     }
 
-    let travel_meta = opts.travel_meta_override.unwrap_or_default();
+    // Post novo já nasce com os programas padrão verificados (Aviasales
+    // com aeroporto-âncora, Airalo internacional); sem isso a geração
+    // publicava sem link de afiliado e só a ativação manual resolvia.
+    let mut travel_meta = opts.travel_meta_override.unwrap_or_default();
+    travel_meta.fill_default_programs(&utcnow().format("%Y-%m-%d").to_string());
     let mut structured_meta = data.structured_meta.clone();
     // Only HTTPS official sources are publishable metadata.
     structured_meta
@@ -448,9 +452,16 @@ async fn generate_from_queue_budget(
         attempts += 1;
         tried_ids.push(item.id);
 
+        // Catálogo atual vence a linha antiga da fila (IATA corrigido
+        // depois do seed, ex.: Auckland SYD -> AKL, Cairo DOH -> CAI).
+        let (is_international, iata_code) =
+            match catalog_travel_meta(&item.destination, &item.country) {
+                Some((intl, iata)) => (intl, iata.to_string()),
+                None => (item.is_international, item.iata_code.clone()),
+            };
         let tmeta = TravelMeta {
-            is_international: item.is_international,
-            iata_code: item.iata_code.clone(),
+            is_international,
+            iata_code,
             ..Default::default()
         };
 

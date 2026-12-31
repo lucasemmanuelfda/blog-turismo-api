@@ -14,6 +14,7 @@ use crate::{
     db::DbPool,
     schemas::{PostRead, PostStatus, StructuredMeta, TravelMeta},
     services::{
+        destinations::catalog_travel_meta_for_slug,
         images::{is_image_url_live, is_public_http_url, ATTRIBUTION, BAD_TERMS},
         slug::norm_text,
     },
@@ -126,6 +127,7 @@ pub struct SelfAuditReport {
     pub failing_count: usize,
     pub fixed_content: usize,
     pub fixed_categories: usize,
+    pub fixed_affiliates: usize,
     pub relinked: u64,
     pub issue_totals: BTreeMap<String, usize>,
     pub samples: Vec<ValidationResult>,
@@ -913,6 +915,7 @@ pub async fn run_self_audit(
 
     let mut fixed_content_count = 0usize;
     let mut fixed_category_count = 0usize;
+    let mut fixed_affiliate_count = 0usize;
     let mut category_cache: HashMap<String, i32> = HashMap::new();
 
     if fix {
@@ -930,6 +933,21 @@ pub async fn run_self_audit(
                 crud::set_post_category_id(pool, post.id, cat_id).await?;
                 post.category_id = Some(cat_id);
                 fixed_category_count += 1;
+            }
+            // Post publicado/agendado sem programa: corrige IATA pelo
+            // catálogo (slug começa pelo destino) e ativa os programas
+            // padrão verificados. Quem já tem programa não é tocado.
+            if post.travel_meta.verified_programs.is_empty() {
+                let mut meta = post.travel_meta.clone();
+                if let Some((is_intl, iata)) = catalog_travel_meta_for_slug(&post.slug) {
+                    meta.is_international = is_intl;
+                    meta.iata_code = iata.to_string();
+                }
+                if meta.fill_default_programs(&utcnow().format("%Y-%m-%d").to_string()) {
+                    crud::set_post_travel_meta(pool, post.id, &meta).await?;
+                    post.travel_meta = meta;
+                    fixed_affiliate_count += 1;
+                }
             }
             if fixed_content_count < max_fixes {
                 let (new_content, actions) = autofix_content(&post.content, &post.title);
@@ -975,6 +993,7 @@ pub async fn run_self_audit(
         failing_count: failing.len(),
         fixed_content: fixed_content_count,
         fixed_categories: fixed_category_count,
+        fixed_affiliates: fixed_affiliate_count,
         relinked,
         issue_totals,
         samples: failing.into_iter().take(15).collect(),
@@ -987,6 +1006,7 @@ pub async fn run_self_audit(
         "failing_count": report.failing_count,
         "fixed_content": report.fixed_content,
         "fixed_categories": report.fixed_categories,
+        "fixed_affiliates": report.fixed_affiliates,
         "relinked": report.relinked,
         "issue_totals": report.issue_totals,
     })) {

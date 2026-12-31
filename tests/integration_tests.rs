@@ -27,7 +27,10 @@ use blog_turismo_api::{
             is_fallback_content, record_reflexion_feedback, AiService,
         },
         cannibalization::{find_cannibalizing_post, find_duplicate_topic},
-        destinations::{seed_topic_queue, GLOBAL_DESTINATIONS},
+        destinations::{
+            catalog_travel_meta, catalog_travel_meta_for_slug, seed_topic_queue,
+            GLOBAL_DESTINATIONS,
+        },
         google_indexing::parse_sitemap_locs,
         images::{
             add_attribution, encode_base64, extract_clean_keyword, image_urls, insert_images,
@@ -535,6 +538,49 @@ Texto gerado automaticamente.\n";
     assert_eq!(classify_category_name("3 dias em Ouro Preto", &[]), "Roteiros");
 }
 
+#[test]
+fn afiliados_padrao_na_geracao_e_catalogo_corrige_iata() {
+    // Internacional com aeroporto: Aviasales + Airalo (padrão 28/12/2026).
+    let mut intl = TravelMeta {
+        is_international: true,
+        iata_code: "AKL".into(),
+        ..Default::default()
+    };
+    assert!(intl.fill_default_programs("2026-12-31"));
+    assert_eq!(intl.verified_programs, ["aviasales", "airalo"]);
+    assert_eq!(intl.verified_at.as_deref(), Some("2026-12-31"));
+    // Não sobrescreve curadoria existente (ex.: Klook por post).
+    assert!(!intl.fill_default_programs("2027-01-01"));
+
+    // Nacional com aeroporto: só Aviasales.
+    let mut nac = TravelMeta {
+        is_international: false,
+        iata_code: "SSA".into(),
+        ..Default::default()
+    };
+    assert!(nac.fill_default_programs("2026-12-31"));
+    assert_eq!(nac.verified_programs, ["aviasales"]);
+
+    // Sem âncora (sem IATA e nacional): fica sem programa, sem inventar.
+    let mut sem_ancora = TravelMeta::default();
+    assert!(!sem_ancora.fill_default_programs("2026-12-31"));
+    assert!(sem_ancora.verified_programs.is_empty());
+
+    // Catálogo atual corrige IATA antigo da fila/post.
+    assert_eq!(
+        catalog_travel_meta("Auckland", "Nova Zelândia"),
+        Some((true, "AKL"))
+    );
+    assert_eq!(
+        catalog_travel_meta_for_slug("cairo-e-as-piramides-de-gize-roteiro"),
+        Some((true, "CAI"))
+    );
+    assert_eq!(
+        catalog_travel_meta_for_slug("as-melhores-praias-do-nordeste"),
+        None
+    );
+}
+
 #[tokio::test]
 async fn self_audit_endpoint_and_relink_and_publish_due() {
     let (app, state) = test_app(default_settings()).await;
@@ -576,6 +622,9 @@ async fn self_audit_endpoint_and_relink_and_publish_due() {
 
     let updated = crud::get_post(&state.db, p.id).await.unwrap().unwrap();
     assert!(updated.category_id.is_some());
+    // Slug sem destino do catálogo e sem IATA: continua sem programa.
+    assert!(updated.travel_meta.verified_programs.is_empty());
+    assert_eq!(rep["fixed_affiliates"], 0);
     assert!(!updated.content.contains("# Roteiro de Praias em Maceió"));
 }
 
