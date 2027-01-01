@@ -972,9 +972,9 @@ pub async fn run_self_audit(
         0
     };
 
-    // Capacidade inicial com teto: a lista cresce conforme o uso, sem
-    // pré-alocar pelo tamanho total vindo do banco (CodeQL #20).
-    let mut results = Vec::with_capacity(posts.len().min(1024));
+    // Sem pré-alocar pelo tamanho vindo do banco (CodeQL #20): a lista
+    // cresce conforme o uso; são poucas centenas de posts.
+    let mut results = Vec::new();
     for post in &posts {
         let probe = check_media && media_ids.contains(&post.id);
         results.push(validate_post(post, probe, client).await);

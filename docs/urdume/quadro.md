@@ -35,8 +35,8 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 
 - [x] Alertas CodeQL restantes corrigidos no código (01/01/2027):
   #21 — endpoint de imagem IA exige HTTPS (HTTP só em loopback, para
-  testes locais), o token nunca sai em claro; #20 — capacidade inicial
-  da auditoria com teto de 1024. Teste unitário cobre o endpoint.
+  testes locais), o token nunca sai em claro; #20 — auditoria sem
+  pré-alocar pelo tamanho vindo do banco. Teste unitário cobre o endpoint.
 
 - [x] Geração nova nasce com os programas de afiliado padrão verificados
   (Aviasales com aeroporto-âncora, Airalo internacional; curadoria por
