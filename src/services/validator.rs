@@ -972,7 +972,9 @@ pub async fn run_self_audit(
         0
     };
 
-    let mut results = Vec::with_capacity(posts.len());
+    // Sem pré-alocar pelo tamanho vindo do banco (CodeQL #20): a lista
+    // cresce conforme o uso; são poucas centenas de posts.
+    let mut results = Vec::new();
     for post in &posts {
         let probe = check_media && media_ids.contains(&post.id);
         results.push(validate_post(post, probe, client).await);

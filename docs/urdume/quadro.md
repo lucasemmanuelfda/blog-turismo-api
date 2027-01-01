@@ -7,8 +7,6 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 
 ## A fazer
 
-- [ ] Triar os alertas CodeQL restantes (2 abertos após a triagem de
-  30/12/2026) — fechar com justificativa ou corrigir.
 - [ ] Confirmar logs sem erro 500 após a troca de porta da
   `DATABASE_URL`; confirmado, exigir SSL obrigatório no banco (Supabase).
 - [ ] Lotes de imagens antigas erradas nos posts: trocar por imagem
@@ -34,6 +32,11 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 - Inventar link, preço, avaliação ou qualquer dado não verificado.
 
 ## Feito
+
+- [x] Alertas CodeQL restantes corrigidos no código (01/01/2027):
+  #21 — endpoint de imagem IA exige HTTPS (HTTP só em loopback, para
+  testes locais), o token nunca sai em claro; #20 — auditoria sem
+  pré-alocar pelo tamanho vindo do banco. Teste unitário cobre o endpoint.
 
 - [x] Geração nova nasce com os programas de afiliado padrão verificados
   (Aviasales com aeroporto-âncora, Airalo internacional; curadoria por
