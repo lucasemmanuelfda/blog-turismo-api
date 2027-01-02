@@ -2,7 +2,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use sqlx::{
-    postgres::{PgConnectOptions, PgPoolOptions},
+    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode},
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     PgPool, SqlitePool,
 };
@@ -147,10 +147,20 @@ pub fn clean_postgres_url(raw: &str) -> String {
 }
 
 /// Parses `raw_url` into `PgConnectOptions` with `statement_cache_capacity(0)` for PgBouncer/Supavisor.
+/// Host remoto sempre exige SSL (o banco em produção também passou a exigir);
+/// só localhost/socket local (dev e CI) mantém o modo da URL.
 pub fn parse_postgres_options(raw_url: &str) -> Result<PgConnectOptions, sqlx::Error> {
     let cleaned = clean_postgres_url(raw_url);
     match PgConnectOptions::from_str(&cleaned) {
-        Ok(opts) => Ok(opts.statement_cache_capacity(0)),
+        Ok(opts) => {
+            let local = matches!(opts.get_host(), "" | "localhost" | "127.0.0.1" | "::1");
+            let opts = if local {
+                opts
+            } else {
+                opts.ssl_mode(PgSslMode::Require)
+            };
+            Ok(opts.statement_cache_capacity(0))
+        }
         Err(e) => {
             // Safe structural diagnostic — NEVER log raw URL, user, password, or host.
             let url_parse_ok = Url::parse(&cleaned).is_ok();
@@ -511,5 +521,20 @@ mod tests {
         let already = "postgresql://u:p%40ss@h:6543/postgres";
         assert_eq!(clean_postgres_url(already), already);
         assert!(parse_postgres_options(already).is_ok());
+    }
+
+    #[test]
+    fn host_remoto_exige_ssl_e_local_nao() {
+        // Sem sslmode na URL e até com sslmode=disable: remoto vira Require.
+        for url in [
+            "postgresql://u:p@db.exemplo.com:5432/postgres",
+            "postgresql://u:p@db.exemplo.com:5432/postgres?sslmode=disable",
+        ] {
+            let opts = parse_postgres_options(url).unwrap();
+            assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require), "{url}");
+        }
+        // Local (dev/CI) mantém o padrão da URL.
+        let local = parse_postgres_options("postgresql://u:p@127.0.0.1:5432/db").unwrap();
+        assert!(matches!(local.get_ssl_mode(), PgSslMode::Prefer));
     }
 }
