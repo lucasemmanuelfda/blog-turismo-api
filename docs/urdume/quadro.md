@@ -7,8 +7,6 @@ técnico neutro (repo público). Card só fecha com prova ao vivo
 
 ## A fazer
 
-- [ ] Confirmar logs sem erro 500 após a troca de porta da
-  `DATABASE_URL`; confirmado, exigir SSL obrigatório no banco (Supabase).
 - [ ] Lotes de imagens antigas erradas nos posts: trocar por imagem
   correta com crédito, licença e texto alternativo em pt-BR.
 - [ ] Preencher `structured_meta` a partir do conteúdo já publicado.
@@ -32,6 +30,13 @@ Itens aguardando token ou decisão do dono (detalhe fora do repo):
 - Inventar link, preço, avaliação ou qualquer dado não verificado.
 
 ## Feito
+
+- [x] SSL obrigatório no banco (02/01/2027): logs sem erro 500/502/503
+  desde 29/12/2026 após a troca de porta da `DATABASE_URL`; SSL
+  enforcement ligado no Supabase via CLI e conferido (`SSL is being
+  enforced`), painel ok e home/sitemap 200 depois. No código, host
+  remoto sempre conecta com `PgSslMode::Require` (só localhost mantém
+  o modo da URL), com teste unitário.
 
 - [x] Alertas CodeQL restantes corrigidos no código (01/01/2027):
   #21 — endpoint de imagem IA exige HTTPS (HTTP só em loopback, para
